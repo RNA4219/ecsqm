@@ -1,0 +1,41 @@
+CC ?= cc
+CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror -Iinclude
+
+ifeq ($(OS),Windows_NT)
+    EXE_EXT := .exe
+    LDLIBS := -lws2_32
+else
+    EXE_EXT :=
+    LDLIBS := -lm
+endif
+
+CORE_SRCS := \
+    src/ecsqm_crypto.c \
+    src/ecsqm_json.c \
+    src/ecsqm_sanitize.c \
+    src/ecsqm_control_and_ledger.c \
+    src/ecsqm_oracles.c \
+    src/ecsqm_calibration.c \
+    src/ecsqm_assurance.c \
+    src/ecsqm_econ_and_drift.c \
+    src/ecsqm_kb_and_closedloop.c \
+    src/ecsqm_cli.c
+
+.PHONY: all test sanitize clean
+
+all: ecsqm$(EXE_EXT) test_ecsqm$(EXE_EXT)
+
+ecsqm$(EXE_EXT): $(CORE_SRCS) include/ecsqm.h
+	$(CC) $(CFLAGS) $(CORE_SRCS) -o $@ $(LDLIBS)
+
+test_ecsqm$(EXE_EXT): $(CORE_SRCS) tests/test_ecsqm_c.c include/ecsqm.h
+	$(CC) $(CFLAGS) -DECSQM_NO_CLI_MAIN=1 $(CORE_SRCS) tests/test_ecsqm_c.c -o $@ $(LDLIBS)
+
+test: test_ecsqm$(EXE_EXT)
+	./test_ecsqm$(EXE_EXT)
+
+sanitize: ecsqm$(EXE_EXT)
+	./ecsqm$(EXE_EXT) sanitize-check --root . --json
+
+clean:
+	rm -f ecsqm ecsqm.exe test_ecsqm test_ecsqm.exe *.o

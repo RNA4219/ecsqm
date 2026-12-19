@@ -1,0 +1,16 @@
+# Root native binaries and build directories (leading-slash anchored)
+/ecsqm
+/ecsqm.exe
+/test_ecsqm
+/test_ecsqm.exe
+/build/
+/dist/
+/.ecsqm/
+
+# Compiler & IDE artifacts
+*.o
+*.obj
+*.pdb
+*.ilk
+*.dSYM/
+compile_commands.json

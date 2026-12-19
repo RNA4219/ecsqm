@@ -1,0 +1,34 @@
+# NOTICE
+
+ecsqm (Epistemic & Control-Theoretic Swarm Quality Management Engine)
+
+Copyright (c) 2026 R_N_A
+Original developer: RNA4219
+Official repository: https://github.com/RNA4219/ecsqm
+
+## Hybrid Licensing Boundary / 三層ハイブリッド・ライセンス境界
+
+1. **Core Engine, CLI & Algorithms (`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`)**:
+   Licensed under the **RNA Third-Party Service Attribution License 1.0 (`RNA-TPSAL-1.0` / `LicenseRef-RNA-TPSAL-1.0`)**.
+   See `LICENSE`. Source-available software; Customer-facing Attribution Notice is required for Paid Third-Party Service Use.
+
+2. **Public Interoperability JSON Wire Schemas (`schemas/*.schema.json`)**:
+   Separately licensed (per `RNA-TPSAL-1.0` Section 13) under the **Apache License, Version 2.0 (`Apache-2.0`)**, subject to preserving this `NOTICE` file on redistribution so external tools and CI adapters can interoperate freely while preserving authorship provenance.
+
+3. **Methodology & Reference Architecture Specification Documents (`docs/` & Architecture Proposal)**:
+   Licensed under **Creative Commons Attribution 4.0 International (`CC BY 4.0`)** — citations, adaptations, and presentations must credit `Original developer: RNA4219 (R_N_A)`.
+
+## Customer attribution template / 顧客向け帰属表示テンプレート
+
+This engagement uses ecsqm, originally developed by RNA4219.
+Official source: https://github.com/RNA4219/ecsqm
+Version or commit: <VERSION_OR_COMMIT>
+Modified: <YES_OR_NO>
+
+本案件では、RNA4219が原開発者であるecsqmを使用しています。
+公式リポジトリ:
+https://github.com/RNA4219/ecsqm
+使用バージョンまたはcommit:
+<VERSION_OR_COMMIT>
+改変:
+<あり・なし>

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/RNA4219/ecsqm/schemas/ecsqm.report.v1.schema.json",
+  "title": "E-CSQM Canonical CLI Output Envelope (ecsqm.report.v1)",
+  "description": "Licensed under Apache-2.0 with NOTICE attribution preservation (Copyright 2026 R_N_A / Original developer: RNA4219).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "engine_version",
+    "command",
+    "exit_code",
+    "result",
+    "non_guarantees"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "ecsqm.report.v1"
+    },
+    "engine_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "command": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exit_code": {
+      "type": "integer",
+      "enum": [0, 1, 2, 3]
+    },
+    "result": {
+      "type": "object"
+    },
+    "non_guarantees": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    }
+  }
+}
