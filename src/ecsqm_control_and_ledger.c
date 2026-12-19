@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 1 (C11 Native):
  *   1. Crash-Durable Append-Only NDJSON WAL State, Optimistic CAS (`read_versions`), & Idempotency Receipt Ledger
  *   2. Two-Phase Prompt Context Admission (`L3_ADMITTED` / `L4_CONTEXT_PRESENT`) & Role-Framing Guard

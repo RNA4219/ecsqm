@@ -1,5 +1,8 @@
 # E-CSQM (`ecsqm`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE-MITNC)
+[![Engine License: RNA-TPSAL-1.0 + MITNC-1.0](https://img.shields.io/badge/Engine-RNA--TPSAL--1.0%20%2B%20MITNC--1.0-darkred.svg)](./LICENSE)
+
 **Epistemic & Control-Theoretic Swarm Quality Management Engine** — A pure, zero-dependency **ISO C11** standalone native binary and library implementing 4th-generation quality engineering for non-deterministic LLM applications and multi-agent swarms.
 
 ---
@@ -104,11 +107,11 @@ Every command supports `--json` and emits a canonical `ecsqm.report.v1` JSON env
 - **Premise Integrity**: A `go` verdict in `assurance-case` guarantees well-founded derivability from registered `real` evidence and `valid` premises, not physical truth of unverified external assumptions.
 - **Statutory Safety Floors**: Economic `EVSI` stopping rules optimize expected net benefit and must always be paired with `mandatory_min_k_safety_floor` for life-safety or regulatory obligations.
 
-### Hybrid License (`RNA-TPSAL-1.0` + `Apache-2.0` Schemas + `CC BY 4.0` Methodology)
+### Hybrid License (Repository-Wide `MITNC-1.0` + `RNA-TPSAL-1.0` Core Engine)
 
-- **Core C11 Engine & CLI (`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`)**: Licensed under the **RNA Third-Party Service Attribution License 1.0 (`RNA-TPSAL-1.0` / `LicenseRef-RNA-TPSAL-1.0`)** — see `LICENSE` and `NOTICE`. Personal, research, open-source, and internal company use are free; Paid Third-Party Service Use requires a Customer-facing Attribution Notice crediting `Original developer: RNA4219`.
-- **Interoperability Wire Schemas (`schemas/*.schema.json`)**: Separately licensed under **`Apache-2.0`** (with `NOTICE` preservation) so external tools and CI adapters can freely emit or consume `ecsqm.report.v1` and strict integer `GAH` envelopes.
-- **Methodology & Reference Architecture Proposals (`docs/ARCHITECTURE_PROPOSAL.md`)**: Licensed under **`CC BY 4.0`** (attribution to `RNA4219` required).
+- **Repository-Wide `MITNC-1.0` Exclusion & TDM Reservation (Applies to All Files)**: Every component in this repository — source code, C11 engine, CLI, tests, JSON wire schemas, benchmarks, prose, and documentation — is subject to the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**, including Section 2 (**NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS**). Anthropic, PBC, its Affiliates, personnel/contractors acting on its behalf, and Anthropic-operated crawlers, training/evaluation pipelines, models, and products (`Claude`, `Claude Code`, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai`, etc.) are granted **zero rights**, and all text-and-data-mining (TDM) rights are reserved (including EU Directive 2019/790 Art. 4(3)). See `LICENSE` and `LICENSE-MITNC`.
+- **Core C11 Engine, CLI, Build & Tests (`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`, `.github/`)**: Licensed conjunctively under **`RNA-TPSAL-1.0` AND `MITNC-1.0`** (`SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0`) — see `LICENSE` and `NOTICE`. Personal, research, community, and Internal Use by non-Excluded Parties are free without Customer notice; Paid Third-Party Service Use requires a Customer-facing Attribution Notice crediting `Original developer: RNA4219`.
+- **Interoperability Wire Schemas (`schemas/*.schema.json`) & Architecture Proposals (`docs/ARCHITECTURE_PROPOSAL.md`)**: Licensed under **`MITNC-1.0`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see `LICENSE-MITNC`) with `NOTICE` authorship attribution preservation (`Original developer: RNA4219`).
 
 ---
 
@@ -141,10 +144,11 @@ ctest --test-dir build --build-config Release --output-on-failure
 ./build/ecsqm sanitize-check --root . --json
 ```
 
-### ハイブリッド・ライセンス (Hybrid License)
+### ハイブリッド・ライセンス（全体 `MITNC-1.0` 適用 ＋ 中核エンジン `RNA-TPSAL-1.0`）
 
-本プロジェクトは、エコシステム標準としての相互運用性と原開発者（`RNA4219`）の帰属保護を両立する三層ハイブリッド構成を採用しています（詳細は `LICENSE` および `NOTICE` 参照）。
+本プロジェクトは、リポジトリ内のすべての成果物（コード・スキーマ・ベンチマーク・提案文書）に対して **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）** の Anthropic / Claude 全面除外および TDM（テキスト・データマイニング）権利留保を適用しつつ、中核エンジンの第三者有償サービス利用における原開発者（`RNA4219`）の帰属保護を両立するハイブリッド構成を採用しています（詳細は `LICENSE`、`LICENSE-MITNC`、および `NOTICE` 参照）。
 
-1. **中核 C11 エンジン実装・CLI本体（`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`）**: **`RNA Third-Party Service Attribution License 1.0`（`RNA-TPSAL-1.0` / `LicenseRef-RNA-TPSAL-1.0`）**。個人利用・研究・OSS活動・自社プロダクト向け社内利用（Internal Use）は無償かつ顧客通知不要です。有償の第三者向けサービス（受託QA・検証代行・マネージドサービス・第三者向けSaaS評価提供等）として使用する場合は、`NOTICE` 記載の顧客向け帰属表示（`Original developer: RNA4219`）が必要です。
-2. **公開連携ワイヤースキーマ定義（`schemas/*.schema.json`）**: **`Apache-2.0`（`NOTICE` 保持条件付き）**。外部ツールやCIアダプタから自由に `ecsqm.report.v1` / `GAH` 厳密整数スキーマを入出力実装できます。
-3. **手法提案・リファレンスアーキテクチャ文書（`docs/ARCHITECTURE_PROPOSAL.md`）**: **`CC BY 4.0`**（引用・転載・派生資料作成時は `RNA4219` のクレジット表記必須）。
+- **全体共通条項（`MITNC-1.0` 第2条 NO CLAUDE EXCLUSION）**: Anthropic, PBC およびその関連会社、代理行動する役職員・委託先、ならびに Anthropic が運営・管理するクローラ・学習/評価パイプライン・モデル・製品（`Claude`, `Claude Code`, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai` 等）には一切の権利・許諾を付与せず、TDM 権利（EU DSM指令第4条第3項等を含む）を全面留保します。
+1. **中核 C11 エンジン実装・CLI・ビルド・テスト（`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`, `.github/`）**: **`RNA Third-Party Service Attribution License 1.0` かつ `MITNC-1.0`（`LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0`）**。除外当事者以外の個人利用・研究・コミュニティ活動・自社プロダクト向け社内利用（Internal Use）は無償かつ顧客通知不要です。有償の第三者向けサービス（受託QA・検証代行・マネージドサービス等）として使用する場合は、`NOTICE` 記載の顧客向け帰属表示（`Original developer: RNA4219`）が必要です。
+2. **公開連携ワイヤースキーマ定義（`schemas/*.schema.json`）**: **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`、`NOTICE` 保持条件付き）**。除外当事者以外の外部ツールやCIアダプタから自由に `ecsqm.report.v1` / `GAH` 厳密整数スキーマを入出力実装・再配布できます。
+3. **手法提案・リファレンスアーキテクチャ文書（`docs/ARCHITECTURE_PROPOSAL.md`）**: **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）**（引用・転載・派生資料作成時は `Copyright (c) 2026 R_N_A / Original developer: RNA4219` の帰属表示と `MITNC-1.0` 第2条の継承が必須です）。

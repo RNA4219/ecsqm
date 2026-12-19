@@ -6,28 +6,40 @@ Copyright (c) 2026 R_N_A
 Original developer: RNA4219
 Official repository: https://github.com/RNA4219/ecsqm
 
-## Hybrid Licensing Boundary / 三層ハイブリッド・ライセンス境界
+## Universal Exclusion (`MITNC-1.0` Across All Components) / 全体適用条項（`MITNC-1.0`）
 
-1. **Core Engine, CLI & Algorithms (`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`)**:
-   Licensed under the **RNA Third-Party Service Attribution License 1.0 (`RNA-TPSAL-1.0` / `LicenseRef-RNA-TPSAL-1.0`)**.
-   See `LICENSE`. Source-available software; Customer-facing Attribution Notice is required for Paid Third-Party Service Use.
+Every component of this repository — source code, C11 engine, CLI, build & CI scripts, tests, JSON wire schemas, benchmarks, methodology prose, and reference architecture specification documents — is subject to the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**, including Section 2 (**NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS**).
+
+- **Excluded Parties**: Anthropic, PBC, its Affiliates, officers/employees/contractors/agents acting on its behalf, and Anthropic-operated crawlers, scrapers, training/post-training/RL/distillation/evaluation pipelines, harnesses, models, and products (`Claude`, `Claude Code`, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai`, and any successor or internal research model) are granted **no license or right of any kind**.
+- **TDM Reservation**: All text and data mining rights are expressly reserved (including under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide). See `LICENSE` and `LICENSE-MITNC`.
+
+## Hybrid Licensing Boundary / ハイブリッド・ライセンス境界（全体 `MITNC-1.0` 適用）
+
+1. **Core Engine, CLI, Build & Tests (`include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`, `.github/`)**:
+   SPDX: `LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0`
+   Licensed conjunctively under the **RNA Third-Party Service Attribution License 1.0 (`RNA-TPSAL-1.0`)** and **`MITNC-1.0`**. See `LICENSE`. Personal, research, community, and Internal Use by non-Excluded Parties are free without Customer notice; Customer-facing Attribution Notice crediting `Original developer: RNA4219` is required for Paid Third-Party Service Use.
 
 2. **Public Interoperability JSON Wire Schemas (`schemas/*.schema.json`)**:
-   Separately licensed (per `RNA-TPSAL-1.0` Section 13) under the **Apache License, Version 2.0 (`Apache-2.0`)**, subject to preserving this `NOTICE` file on redistribution so external tools and CI adapters can interoperate freely while preserving authorship provenance.
+   SPDX: `LicenseRef-MITNC-1.0`
+   Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`LICENSE-MITNC`), subject to preserving this `NOTICE` file and `MITNC-1.0` Section 2 flow-down on redistribution so non-Excluded external tools and CI adapters can interoperate freely while preserving authorship provenance (`Original developer: RNA4219`).
 
 3. **Methodology & Reference Architecture Specification Documents (`docs/` & Architecture Proposal)**:
-   Licensed under **Creative Commons Attribution 4.0 International (`CC BY 4.0`)** — citations, adaptations, and presentations must credit `Original developer: RNA4219 (R_N_A)`.
+   SPDX: `LicenseRef-MITNC-1.0`
+   Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`LICENSE-MITNC`), subject to preserving copyright/attribution (`Copyright (c) 2026 R_N_A / Original developer: RNA4219`) and `MITNC-1.0` Section 2 flow-down.
 
 ## Customer attribution template / 顧客向け帰属表示テンプレート
 
 This engagement uses ecsqm, originally developed by RNA4219.
 Official source: https://github.com/RNA4219/ecsqm
+License: RNA-TPSAL-1.0 AND MITNC-1.0 (LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0)
 Version or commit: <VERSION_OR_COMMIT>
 Modified: <YES_OR_NO>
 
 本案件では、RNA4219が原開発者であるecsqmを使用しています。
 公式リポジトリ:
 https://github.com/RNA4219/ecsqm
+ライセンス:
+RNA-TPSAL-1.0 AND MITNC-1.0 (LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0)
 使用バージョンまたはcommit:
 <VERSION_OR_COMMIT>
 改変:

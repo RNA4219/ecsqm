@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Bounds-Checked Recursive-Descent JSON Parser, Duplicate-Key & Float/NaN Rejector,
  * Canonical Lexicographic JSON Serializer, and Stage 0 Strict Rational Metric Contracts.
  */

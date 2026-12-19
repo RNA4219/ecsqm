@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 4 (C11 Native + P1-1 O(|V|+|J|) Dowling-Gallier Horn-Worklist Optimization):
  *   - 3-Valued Well-Founded Semantics JTMS/ATMS Living Assurance Graph
  *   - QEG `gate-input.json` Import & Fail-Closed Round-Trip Export + GAH Export

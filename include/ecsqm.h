@@ -1,9 +1,11 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ *
  * E-CSQM (Epistemic & Control-Theoretic Swarm Quality Management Engine)
  * Pure Zero-Dependency ISO C11 Core Header
  *
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
- * Licensed under RNA-TPSAL-1.0 (see LICENSE and NOTICE).
+ * Licensed under RNA-TPSAL-1.0 AND MITNC-1.0 (MIT + NO CLAUDE License; see LICENSE, LICENSE-MITNC, and NOTICE).
  */
 
 #ifndef ECSQM_H

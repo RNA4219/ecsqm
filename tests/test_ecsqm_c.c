@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * E-CSQM Pure ISO C11 Mathematical Falsification & Adversarial Hardening Suite
  *
  * Verifies all 7 architectural pillars, all 34 adversarial edge-case guards,

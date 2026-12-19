@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/RNA4219/ecsqm/schemas/gah.assess-request.v1.schema.json",
   "title": "Strict Integer Rational Guardrail Assessment Request (GAH-Compatible v1)",
-  "description": "Licensed under Apache-2.0 with NOTICE attribution preservation (Copyright 2026 R_N_A / Original developer: RNA4219). Rejects floating-point numbers.",
+  "description": "SPDX-License-Identifier: LicenseRef-MITNC-1.0. Licensed under MIT + NO CLAUDE License (MITNC-1.0) with NOTICE attribution preservation (Copyright 2026 R_N_A / Original developer: RNA4219). Rejects floating-point numbers.",
   "type": "object",
   "additionalProperties": false,
   "required": [

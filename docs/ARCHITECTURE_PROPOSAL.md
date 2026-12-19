@@ -1,6 +1,6 @@
 # LLM時代の世代を変える品質管理：認識論的・制御理論的スウォーム品質管理（E-CSQM）の提案
 
-> **License**: This methodology and reference architecture specification document is licensed under **Creative Commons Attribution 4.0 International (`CC BY 4.0`)**. Citations, adaptations, and presentations must credit `Original developer: RNA4219 (R_N_A)`.
+> **License (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**: This methodology and reference architecture specification document is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (see `LICENSE-MITNC` and `NOTICE`). Citations, adaptations, and redistributions by non-Excluded Parties must preserve `Copyright (c) 2026 R_N_A (Original developer: RNA4219)` and `MITNC-1.0` Section 2 (`NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS`; zero rights granted to Anthropic, PBC / Claude / ClaudeBot and full TDM opt-out).
 
 本提案書は、品質管理（QC）・品質保証（QA）・品質マネジメント（QM）の14主要領域と10周辺学問領域（556知識エントリ・778関係エッジ・書誌754件・Sankai手順45編）を体系化した公開知識基盤 [RNA4219/qa-knowledge-base](https://github.com/RNA4219/qa-knowledge-base) と、契約・状態排他・コンテキスト送達証明・独立検収・証跡グラフを担う公開マルチエージェントOSS群を統合し、**LLM・自律エージェント時代の品質管理を第3世代（過渡期）から第4世代へ進化させる手法と組織方針**を定義するものである。
 
@@ -229,10 +229,11 @@ AIシステムやエージェントハーネスを継続改善する際、最も
 
 ---
 
-## 6. ライセンスとエコシステム帰属方針（3層ハイブリッド構成）
+## 6. ライセンスとエコシステム帰属方針（全体 `MITNC-1.0` 適用ハイブリッド構成）
 
-公開標準としての普及速度と、第三者商用サービス（SaaS・受託検証・マネージドAI基盤）における原開発者（`RNA4219`）の帰属保護を両立するため、以下の**3層ハイブリッド・ライセンス**を採用する。
+公開エコシステムにおける相互運用性と、第三者商用サービス（SaaS・受託検証・マネージドAI基盤）における原開発者（`RNA4219`）の帰属保護、および **Anthropic, PBC / Claude 系クローラ・学習・評価パイプラインからの全面除外と TDM 権利留保**を両立するため、リポジトリ・提案書の**全体**に **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）** を適用したハイブリッド・ライセンスを採用する。
 
-1. **手法提案書・アーキテクチャ仕様文書（本文書）**: **`CC BY 4.0`**（Creative Commons Attribution 4.0 International — 引用・資料転載・派生設計時は `Original developer: RNA4219 (R_N_A)` の帰属表記を必須とする）。
-2. **公開連携 JSON ワイヤースキーマ（`schemas/*.schema.json`）**: **`Apache-2.0` + `NOTICE`**（外部 CI やサードパーティ製ハーネスが法務摩擦なく接続アダプタを実装でき、再配布時には `NOTICE` による帰属を保持する）。
-3. **中核品質管理エンジン実装・CLI 本体（`ecsqm`）**: **`RNA Third-Party Service Attribution License 1.0`（`RNA-TPSAL-1.0` / `LicenseRef-RNA-TPSAL-1.0`）**（個人・研究・自社内 CI 利用は無償かつ通知不要としつつ、有償の第三者向け QA / 検証 / マネージドサービス提供時には顧客可視ドキュメントへの `Original developer: RNA4219` 帰属表示を義務づけ、無記名ホワイトラベル利用を防止する）。
+- **全体共通条項（`MITNC-1.0` 第2条 NO CLAUDE EXCLUSION & TDM 留保）**: コード・CLI・スキーマ・ベンチマーク・本提案書のすべてにおいて、Anthropic, PBC およびその関連会社、代理行動する役職員・委託先、ならびに Anthropic が運営・管理するクローラ・学習/評価パイプライン・モデル・製品（`Claude`, `Claude Code`, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai` 等）には一切の権利を付与せず、テキスト・データマイニング（EU DSM指令第4条第3項等）を明示的に拒否・留保する。
+1. **手法提案書・アーキテクチャ仕様文書（本文書）**: **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）**（除外当事者以外の引用・資料転載・派生設計は自由とし、`Copyright (c) 2026 R_N_A / Original developer: RNA4219` の帰属表記および `MITNC-1.0` 第2条の継承を必須とする）。
+2. **公開連携 JSON ワイヤースキーマ（`schemas/*.schema.json`）**: **`MIT + NO CLAUDE License`（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）+ `NOTICE`**（除外当事者以外の外部 CI やサードパーティ製ハーネスが接続アダプタを自由に実装でき、再配布時には `NOTICE` による帰属と `MITNC-1.0` 第2条を保持する）。
+3. **中核品質管理エンジン実装・CLI 本体（`ecsqm`）**: **`RNA Third-Party Service Attribution License 1.0` かつ `MITNC-1.0`（`LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0`）**（除外当事者以外の個人・研究・自社内 CI 利用は無償かつ顧客通知不要としつつ、有償の第三者向け QA / 検証 / マネージドサービス提供時には顧客可視ドキュメントへの `Original developer: RNA4219` 帰属表示を義務づけ、無記名ホワイトラベル利用を防止する）。

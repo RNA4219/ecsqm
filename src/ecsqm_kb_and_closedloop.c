@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 5 & 7 (C11 Native + P0-1 Pre-Indexed BM25/Adjacency KB + P2-1 Wild Cluster Bootstrap DiD):
  *   1. Pre-Indexed Hybrid JA/EN BM25 + 8-Axis + 1-Hop Refutation Portfolio Selector & Sankai Floor Packer
  *   2. Callaway-Sant'Anna Cohort-Time ATT(g,t) with Unit-Clustered Influence SEs + 4,999-Draw Rademacher

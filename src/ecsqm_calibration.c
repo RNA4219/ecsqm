@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 3 (C11 Native + P0-2 O(1) Sufficient-Statistic Optimization):
  *   - High-Precision Inverse Standard Normal Quantile (Acklam rational approximation, < 1.15e-9 error)
  *   - Bidirectional A/B & B/A Position-Swap Debiaser

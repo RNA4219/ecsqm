@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 6 (C11 Native + P0-3 Sliding-Window ACI + P2-1 Betting Martingale e-Process):
  *   - Sliding-Window Calibration Buffer Adaptive Conformal Inference (`drift-guard aci`)
  *   - SRM-Guarded Always-Valid Normal-Mixture mSPRT + Bounded Betting Martingale e-Process (`drift-guard msprt`)

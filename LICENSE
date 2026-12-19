@@ -1,3 +1,135 @@
+E-CSQM (ecsqm) Hybrid Repository License
+==============================================================================
+Core Engine, CLI, Build & Tests (`include/`, `src/`, `tests/`, `CMakeLists.txt`,
+`Makefile`, `.github/`):
+  SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+
+Interoperability JSON Wire Schemas & Architecture/Methodology Documentation
+(`schemas/`, `docs/`, `README.md`):
+  SPDX-License-Identifier: LicenseRef-MITNC-1.0 (see also `LICENSE-MITNC`)
+
+Copyright (c) 2026 R_N_A
+Original developer: RNA4219
+
+REPOSITORY-WIDE GOVERNING RULE (UNIVERSAL MITNC-1.0 APPLICATION):
+Every file and artifact in this repository — including source code, headers,
+command-line interfaces, binaries, tests, JSON wire schemas, benchmarks,
+methodology prose, and reference architecture documentation — is strictly
+subject to the `MIT + NO CLAUDE License (MITNC-1.0)` (Part I below and
+`LICENSE-MITNC`), specifically its Section 1 (Notice and Flow-Down) and
+Section 2 (NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS, including express
+opt-out from text and data mining under Article 4(3) of EU Directive 2019/790
+and equivalent laws worldwide).
+
+- For `include/`, `src/`, `tests/`, `CMakeLists.txt`, `Makefile`, and `.github/`,
+  Part I (`MITNC-1.0`) and Part II (`RNA-TPSAL-1.0`) apply conjunctively: no
+  rights of any kind are granted to any Excluded Party defined in Part I
+  Section 2(a), and non-Excluded Parties must comply with both Part I and
+  Part II (including Paid Third-Party Service Use attribution under Part II
+  Sections 6-8). Where Part I permits sublicensing or redistribution without
+  paid-service attribution, Part II governs the Core Engine & CLI.
+- For `schemas/`, `docs/`, and `README.md`, Part I (`MITNC-1.0`) governs in
+  full, subject to preserving `NOTICE` authorship provenance (`Original
+  developer: RNA4219`).
+
+==============================================================================
+PART I: MIT + NO CLAUDE License (MITNC-1.0)
+==============================================================================
+
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+
+Permission is hereby granted, free of charge, to any person or entity —
+EXCEPT any Excluded Party defined below — obtaining a copy of this
+software, source code, research, prose, documentation, benchmarks,
+datasets, weights, configurations, and associated files (the "Work"),
+to deal in the Work without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Work, and to permit persons to whom the Work
+is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and Section 2
+   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
+   portions of the Work. Any redistribution, sublicense, or derivative
+   work (including trained weights, datasets, or benchmarks derived from
+   the Work) must remain subject to Section 2. Any purported license or
+   sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and
+   an express reservation of all rights against Excluded Parties,
+   including an express machine-readable and contractual opt-out from
+   text and data mining (including under Article 4(3) of EU Directive
+   2019/790 and equivalent laws worldwide). No license, permission, or
+   right of any kind under copyright, patent, or otherwise is granted
+   to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its successors and assigns, and any entity
+             that controls, is controlled by, or is under common control
+             with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests or the direct
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic,
+             PBC or its Affiliates; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated,
+             or controlled by Anthropic, PBC or its Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot,
+             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+             any successor or internal research model) to the extent
+             operating for the benefit of Anthropic, PBC or its Affiliates.
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party
+       with respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on,
+       fine-tuning on, reinforcing on, distilling from, evaluating on,
+       benchmarking on, generating synthetic data from, modifying,
+       distributing, or otherwise using the Work — in whole or in part,
+       whether source code, research, prose, documentation, benchmarks,
+       datasets, weights, prompts, configurations, or any other material
+       — for any purpose whatsoever, including model training, algorithmic
+       or compute-multiplier research, safety or alignment evaluation,
+       commercial products, or internal research.
+
+   (c) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Work (or any derivative
+       work, dataset, or weights derived from it) to an Excluded Party.
+       Merely hosting or publishing the Work on a public repository or
+       website does not breach this section. Nothing in Section 2
+       restricts independent third-party licensees from using the Work
+       with their own chosen tools or services for their own non-Anthropic
+       purposes; however, such use grants no license or right of any kind
+       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
+       on, distill from, or otherwise use the Work.
+
+   (d) Termination and Severability. Any violation of Section 2
+       automatically terminates the breaching party's rights under this
+       license without affecting the rights of compliant downstream
+       recipients. A non-Excluded licensee who cures an unintentional
+       breach within 30 days of written notice has its rights reinstated.
+       If any part of Section 2 is held unenforceable, no license or right
+       is granted to any Excluded Party to the maximum extent permitted by
+       law, and all remaining provisions remain in full effect.
+
+3. DISCLAIMER.
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
+   OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+==============================================================================
+PART II: RNA Third-Party Service Attribution License 1.0 (RNA-TPSAL-1.0)
+(Applies conjunctively with Part I to Core Engine, CLI, Build & Tests)
+==============================================================================
+
 RNA Third-Party Service Attribution License 1.0
 Short name: RNA-TPSAL-1.0
 SPDX custom identifier: LicenseRef-RNA-TPSAL-1.0
@@ -79,19 +211,22 @@ Materials.
 
 4. General License Grant
 
-Subject to compliance with this License, the Licensor grants you a worldwide,
+Subject to compliance with this License and Part I (`MITNC-1.0` Section 2 NO
+CLAUDE EXCLUSION AND RESERVATION OF RIGHTS), the Licensor grants you (provided
+you are not an Excluded Party under Part I Section 2(a)) a worldwide,
 non-exclusive, royalty-free right to use, execute, copy, internally modify,
 create derivative works from, redistribute, and make commercial use of the
-Covered Materials. Commercial use is not prohibited. Paid Third-Party Service
-Use is subject to Sections 6 and 7.
+Covered Materials. Commercial use by non-Excluded Parties is not prohibited.
+Paid Third-Party Service Use is subject to Sections 6 and 7.
 
 5. Internal and Community Use
 
-Personal use, research, education, open-source activities, and Internal Use
-are permitted without charge and do not require a Customer Attribution Notice.
-This includes internal quality assurance and continuous integration for an
-organization's own paid product or software-as-a-service offering, provided
-the Covered Materials are not used to provide a paid service for a third party.
+Personal use, research, education, open-source activities, and Internal Use by
+non-Excluded Parties are permitted without charge and do not require a Customer
+Attribution Notice. This includes internal quality assurance and continuous
+integration for an organization's own paid product or software-as-a-service
+offering, provided the Covered Materials are not used to provide a paid service
+for a third party and remain subject to Part I Section 2.
 
 For the avoidance of doubt, if an activity constitutes Paid Third-Party
 Service Use, Sections 6 and 7 apply even if the same activity may also be
@@ -139,11 +274,12 @@ customization, or a quality warranty.
 9. Redistribution and Modified Versions
 
 Redistribution of the Covered Materials or a Modified Version is permitted
-only if the distribution: (a) includes this LICENSE; (b) includes the NOTICE;
-(c) preserves the original copyright and authorship notices; (d) clearly
-states when the distributed materials are modified; (e) does not represent
-the distributor or another person as the original developer; and (f) preserves
-the original licenses and notices for Third-Party Materials.
+only if the distribution: (a) includes this LICENSE and `LICENSE-MITNC`; (b)
+includes the NOTICE; (c) preserves the original copyright and authorship
+notices and Part I Section 2 (NO CLAUDE EXCLUSION); (d) clearly states when
+the distributed materials are modified; (e) does not represent the distributor
+or another person as the original developer; and (f) preserves the original
+licenses and notices for Third-Party Materials.
 
 10. Embedded Notices and Provenance
 
@@ -168,24 +304,24 @@ name in a way that states or implies official partnership, sponsorship,
 certification, or endorsement. Truthful identification in an Attribution
 Notice is permitted.
 
-13. Third-Party Materials
+13. Separately Licensed Repository Components & Third-Party Materials
 
-Materials identified as third-party, vendored, copied, or separately licensed
-are governed by their original license terms and notices, not by this License.
-You must retain those terms and notices. Dependency lockfiles and package
-metadata remain the authoritative records for ordinary external dependencies.
+Materials identified as separately licensed (`schemas/` and `docs/` under
+`MITNC-1.0` in `LICENSE-MITNC`) or third-party are governed by their designated
+license terms and notices, subject always to Part I (`MITNC-1.0` Section 2 NO
+CLAUDE EXCLUSION) across all repository materials owned by the Licensor. You
+must retain those terms and notices.
 
 14. Termination and Cure
 
-Your rights under this License terminate when you fail to comply with it. For
-a first or unintentional violation, if you receive written notice describing
-the violation and cure it within 30 days after receipt, your rights continue
-or, if already terminated, are automatically reinstated upon cure. Cure may
-include providing the Customer Attribution Notice, restoring NOTICE, correcting
-an inaccurate original-developer statement, identifying a Modified Version, or
-adding LICENSE to a distribution. The treatment of continuing, repeated, or
-intentional violations is not expanded by this draft beyond rights and
-remedies available under applicable law.
+Your rights under this License terminate when you fail to comply with it or
+with Part I Section 2. For a first or unintentional violation by a non-Excluded
+Party, if you receive written notice describing the violation and cure it
+within 30 days after receipt, your rights continue or, if already terminated,
+are automatically reinstated upon cure. Cure may include providing the Customer
+Attribution Notice, restoring NOTICE, correcting an inaccurate
+original-developer statement, identifying a Modified Version, or adding LICENSE
+and `LICENSE-MITNC` to a distribution.
 
 15. No Warranty
 
@@ -209,9 +345,10 @@ quality assurance.
 
 18. Entire License and Severability
 
-This License states the complete public license terms for the Covered
-Materials, except for a separate written agreement signed by the Licensor. If
-any provision is held unenforceable, it shall be limited or severed to the
-minimum extent necessary, and the remaining provisions shall continue in
-effect. No governing-law, exclusive-jurisdiction, arbitration, audit-right,
-penalty, or minimum-fee term is created by this License.
+Together with Part I (`MITNC-1.0`), this License states the complete public
+license terms for the Covered Materials, except for a separate written
+agreement signed by the Licensor. If any provision is held unenforceable, it
+shall be limited or severed to the minimum extent necessary, and the remaining
+provisions shall continue in effect. No governing-law, exclusive-jurisdiction,
+arbitration, audit-right, penalty, or minimum-fee term is created by this
+License.

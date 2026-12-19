@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 2 (C11 Native + P1-2 Hash-Indexed Optimization):
  *   - Adaptive Local CI (`lci.report.v1`) Unverified Surfaces & Vacuous Run Gate
  *   - CheckList Behavioral Matrix (`MFT`, `INV`, `DIR`) + `HATE/v1` NDJSON Emitter

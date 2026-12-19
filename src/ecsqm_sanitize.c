@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 0 (P0-4 Optimized): High-Speed C11 Zero-Leak Sanitizer
  * Features:
  *   - 65,536-slot open-addressing memoization cache for sub-token SHA-256 digest checks

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
 # Root native binaries and build directories (leading-slash anchored)
 /ecsqm
 /ecsqm.exe

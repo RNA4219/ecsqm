@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, FNV-1a 64-bit, Dynamic Buffer, and Crash-Durable File I/O.
  */
 #ifndef _WIN32

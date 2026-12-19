@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
+ * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
+ *
  * Stage 5 & Unified CLI (C11 Native):
  *   - Zero-Dependency Native Winsock2 / POSIX Socket HTTP/1.1 Local LLM Batch Runner (`local-batch`)
  *     with C11 WAL Resumable Checkpointing, Context Safety Floor, and Bidirectional Position-Swap
