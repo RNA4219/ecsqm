@@ -181,7 +181,7 @@ AIシステムやエージェントハーネスを継続改善する際、最も
 2. **95%CI 非劣性ゲート ＋ ICH E10「3群ゴールドスタンダード」による Biocreep 阻止**:
    軽量モデル化やハーネス変更の非劣性検証では、**①新候補（Treatment）・②不変の初代認定ゴールドアンカー（Fixed Gold Anchor）・③既知の人工欠陥注入群（Negative/Mutant Control：検出力確認用）の3群同時評価**を義務づけ、標本不足時は捏造合格を禁じて判定保留（`HOLD_INSUFFICIENT_SAMPLE`）とする。
 3. **段階的 DiD（Wild Cluster Bootstrap 併用）による施策因果識別と ODC×STAMP ポストモーテム**:
-   - QA施策を複数チームへ段階導入する効果測定では、負の重みバイアスが生じる従来TWFE回帰を禁じ、**Callaway-Sant'Anna (2021) ＋ Rademacher Wild Cluster Bootstrap および Borusyak Imputation DiD** で真の欠陥削減効果を識別する。
+   - QA施策を複数チームへ段階導入する効果測定では、負の重みバイアスが生じる従来TWFE回帰を禁じ、**Callaway-Sant'Anna (2021) ＋ Webb 6点 Wild Cluster Bootstrap および Borusyak Imputation DiD** で真の欠陥削減効果を識別する。
    - 障害分析では浅い個人帰責（「ヒューマンエラー」等）を機械的に拒否し、**STAMP/CAST 制御ループ欠陥分析 ＋ 直交欠陥分類（ODC）** から保証ケース前提の自動撤回へ直結させる。
 
 ---

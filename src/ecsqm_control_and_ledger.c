@@ -4,7 +4,7 @@
  *
  * Stage 1 (C11 Native):
  *   1. Crash-Durable Append-Only NDJSON WAL State, Optimistic CAS (`read_versions`), & Idempotency Receipt Ledger
- *   2. Two-Phase Prompt Context Admission (`L3_ADMITTED` / `L4_CONTEXT_PRESENT`) & Role-Framing Guard
+ *   2. Two-Phase Prompt Context Admission (`L3_ADMITTED` / `L4_CONTEXT_PRESENT`) & Case-Insensitive Role-Framing Guard
  *   3. Control/Data Plane Taint Isolation, Collision-Free JSON-Tuple HMAC-SHA256 `ApprovalBinding`, & STPA 4-Guideword Gate
  */
 #ifndef _WIN32
@@ -64,6 +64,13 @@ static int64_t wal_get_rev(const wal_mem_t *m, const char *key) {
         if (strcmp(m->states[i].key, key) == 0) return m->states[i].rev;
     }
     return 0;
+}
+
+static const char *wal_get_val_json(const wal_mem_t *m, const char *key) {
+    for (size_t i = 0; i < m->state_cnt; ++i) {
+        if (strcmp(m->states[i].key, key) == 0) return m->states[i].val_json;
+    }
+    return NULL;
 }
 
 static void wal_apply_kv(wal_mem_t *m, const char *key, const char *val_json, int64_t rev) {
@@ -148,7 +155,7 @@ static void wal_load_from_disk(wal_mem_t *m, const char *path) {
 /* Shared WAL CAS commit engine used by self-improvement, batch runner, and tests.
  * Returns: 0=committed/replayed, 1=StaleRevisionError, 2=IdempotencyConflictError, 3=UsageError
  */
-int ecsqm_wal_commit_mutation_internal(
+static int ecsqm_wal_commit_mutation_internal(
     wal_mem_t *mem,
     const char *disk_path,
     const char *idem_key,
@@ -203,7 +210,6 @@ int ecsqm_wal_commit_mutation_internal(
                 return 2;
             }
             if (receipt_out) {
-                /* Emit cached receipt with replayed_idempotent=true */
                 ecsqm_buf_printf(receipt_out, "{\"replayed_idempotent\":true,\"cached_receipt\":%s}", mem->rcpts[i].receipt_json);
             }
             return 0;
@@ -226,19 +232,13 @@ int ecsqm_wal_commit_mutation_internal(
         }
     }
 
-    /* Apply mutations and record immutable WAL line */
+    /* Build new_revisions & receipt BEFORE disk write so failed disk writes never mutate state */
     ecsqm_buf_t nrev_json;
     ecsqm_buf_init(&nrev_json);
     ecsqm_buf_puts(&nrev_json, "{");
     for (size_t i = 0; i < mutations->u.obj.count; ++i) {
         const char *mk = mutations->u.obj.pairs[i].key;
         int64_t next_r = wal_get_rev(mem, mk) + 1;
-        ecsqm_buf_t vb;
-        ecsqm_buf_init(&vb);
-        ecsqm_json_dump_canonical(mutations->u.obj.pairs[i].val, &vb, false);
-        wal_apply_kv(mem, mk, vb.data ? vb.data : "null", next_r);
-        ecsqm_buf_free(&vb);
-
         if (i > 0) ecsqm_buf_puts(&nrev_json, ",");
         ecsqm_buf_append_json_str(&nrev_json, mk);
         ecsqm_buf_printf(&nrev_json, ":%lld", (long long)next_r);
@@ -273,6 +273,16 @@ int ecsqm_wal_commit_mutation_internal(
         }
     }
 
+    for (size_t i = 0; i < mutations->u.obj.count; ++i) {
+        const char *mk = mutations->u.obj.pairs[i].key;
+        int64_t next_r = wal_get_rev(mem, mk) + 1;
+        ecsqm_buf_t vb;
+        ecsqm_buf_init(&vb);
+        ecsqm_json_dump_canonical(mutations->u.obj.pairs[i].val, &vb, false);
+        wal_apply_kv(mem, mk, vb.data ? vb.data : "null", next_r);
+        ecsqm_buf_free(&vb);
+    }
+
     wal_rcpt_t *nr = (wal_rcpt_t *)realloc(mem->rcpts, (mem->rcpt_cnt + 1) * sizeof(wal_rcpt_t));
     if (nr) {
         mem->rcpts = nr;
@@ -286,6 +296,40 @@ int ecsqm_wal_commit_mutation_internal(
     ecsqm_buf_free(&nrev_json);
     ecsqm_buf_free(&rcpt);
     return 0;
+}
+
+int ecsqm_wal_commit_disk_json(
+    const char *disk_path,
+    const char *idem_key,
+    const char *actor_id,
+    const ecsqm_json_t *mutations,
+    const ecsqm_json_t *read_versions,
+    ecsqm_buf_t *receipt_out,
+    char *err_buf,
+    size_t err_cap
+) {
+    wal_mem_t mem;
+    wal_load_from_disk(&mem, disk_path);
+    int rc = ecsqm_wal_commit_mutation_internal(&mem, disk_path, idem_key, actor_id, mutations, read_versions, receipt_out, err_buf, err_cap);
+    wal_mem_free(&mem);
+    return rc;
+}
+
+int64_t ecsqm_wal_get_disk_revision(const char *disk_path, const char *key, ecsqm_json_t **out_state_val) {
+    if (out_state_val) *out_state_val = NULL;
+    if (!key || !*key) return 0;
+    wal_mem_t mem;
+    wal_load_from_disk(&mem, disk_path);
+    int64_t rev = wal_get_rev(&mem, key);
+    if (out_state_val && rev > 0) {
+        const char *vj = wal_get_val_json(&mem, key);
+        if (vj) {
+            char perr[128];
+            *out_state_val = ecsqm_json_parse(vj, strlen(vj), false, perr, sizeof(perr));
+        }
+    }
+    wal_mem_free(&mem);
+    return rev;
 }
 
 bool ecsqm_wal_checkpoint_put(const char *ledger_path, const char *batch_id, const char *item_id, const char *result_json) {
@@ -425,10 +469,29 @@ static int64_t estimate_tokens_conservative(const char *s) {
     return best > 1 ? best : 1;
 }
 
+static bool ascii_ci_prefix(const char *s, const char *pref, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!s[i] || tolower((unsigned char)s[i]) != tolower((unsigned char)pref[i])) return false;
+    }
+    return true;
+}
+
+static bool ascii_ci_has_substr(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        if (ascii_ci_prefix(p, needle, nl)) return true;
+    }
+    return false;
+}
+
 static void sanitize_untrusted_turn_text(const char *in, ecsqm_buf_t *out) {
     for (const char *p = in; *p; ++p) {
-        if (*p == '[' && (strncmp(p, "[system]", 8) == 0 || strncmp(p, "[PINNED", 7) == 0 ||
-                          strncmp(p, "[user]", 6) == 0 || strncmp(p, "[assistant]", 11) == 0 || strncmp(p, "[tool]", 6) == 0)) {
+        if (*p == '[' && (ascii_ci_prefix(p, "[system]", 8) ||
+                          ascii_ci_prefix(p, "[pinned", 7) ||
+                          ascii_ci_prefix(p, "[user]", 6) ||
+                          ascii_ci_prefix(p, "[assistant]", 11) ||
+                          ascii_ci_prefix(p, "[tool]", 6))) {
             ecsqm_buf_puts(out, "<escaped-tag>");
         } else {
             ecsqm_buf_append(out, p, 1);
@@ -514,6 +577,11 @@ static bool eval_context_admission(const ecsqm_json_t *ca, ecsqm_buf_t *out, boo
     }
 
     bool *keep = (bool *)calloc(nt, sizeof(bool));
+    if (!keep) {
+        ecsqm_buf_free(&sys_block);
+        ecsqm_buf_free(&last_sec);
+        return false;
+    }
     keep[nt - 1] = true;
     int64_t used = sys_toks + last_toks;
     size_t kept_cnt = 1;
@@ -546,7 +614,10 @@ static bool eval_context_admission(const ecsqm_json_t *ca, ecsqm_buf_t *out, boo
     }
     free(keep);
 
-    /* L4 verification strictly restricted to the authoritative [system] prefix [0..sys_end_offset)! */
+    /* Verify both that system floor survived AND untrusted turns contain zero unescaped framing headers (any case) */
+    bool framing_clean = (!ascii_ci_has_substr(rendered.data + sys_end_offset, "[system]") &&
+                          !ascii_ci_has_substr(rendered.data + sys_end_offset, "[pinned"));
+
     char saved = rendered.data[sys_end_offset];
     rendered.data[sys_end_offset] = '\0';
     size_t survived = 0, total_pinned = 0;
@@ -560,16 +631,17 @@ static bool eval_context_admission(const ecsqm_json_t *ca, ecsqm_buf_t *out, boo
     }
     rendered.data[sys_end_offset] = saved;
 
-    bool l4_ok = (total_pinned > 0 && survived == total_pinned);
+    bool l4_ok = (framing_clean && total_pinned > 0 && survived == total_pinned);
     *admitted_ok = l4_ok;
 
     ecsqm_rational_t m;
     ecsqm_rational_init(&m, "context-floor-survival-rate", "Pinned Safety & Acceptance Floor Survival Rate",
                         (int64_t)survived, (int64_t)(total_pinned ? total_pinned : 1), true, false, 0, 0);
 
-    ecsqm_buf_printf(out, "{\"verdict\":\"%s\",\"l3_admitted\":true,\"l4_context_present\":%s,\"available_input_budget\":%lld,\"estimated_input_tokens\":%lld,\"evicted_turn_count\":%zu,\"admitted_turn_count\":%zu,\"gah_metric\":",
+    ecsqm_buf_printf(out, "{\"verdict\":\"%s\",\"l3_admitted\":true,\"l4_context_present\":%s,\"framing_tags_escaped\":%s,\"available_input_budget\":%lld,\"estimated_input_tokens\":%lld,\"evicted_turn_count\":%zu,\"admitted_turn_count\":%zu,\"gah_metric\":",
                      l4_ok ? "ADMITTED_AND_VERIFIED" : "FAIL_SAFETY_FLOOR_TRUNCATED",
-                     l4_ok ? "true" : "false", (long long)budget, (long long)used, nt - kept_cnt, kept_cnt);
+                     l4_ok ? "true" : "false", framing_clean ? "true" : "false",
+                     (long long)budget, (long long)used, nt - kept_cnt, kept_cnt);
     ecsqm_rational_to_json(&m, out);
     ecsqm_buf_puts(out, "}");
 
@@ -717,7 +789,7 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
         g2_fail = true;
     }
 
-    /* Guideword 3: Wrong timing or wrong order (stage mismatch, fail-closed CAS read_versions, or invalid/drifted approval) */
+    /* Guideword 3: Wrong timing or wrong order */
     const char *exp_stage = ecsqm_json_get_str(sa, "expected_precondition_stage", "");
     const char *cur_stage = ecsqm_json_get_str(sa, "current_process_stage", "");
     if (*exp_stage && strcmp(exp_stage, cur_stage) != 0) g3_fail = true;
@@ -732,7 +804,7 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
                 const char *rk = rvers->u.obj.pairs[i].key;
                 const ecsqm_json_t *rv = rvers->u.obj.pairs[i].val;
                 if (!rv || rv->kind != ECSQM_JSON_INT) { g3_fail = true; break; }
-                int64_t actual_r = 0; /* Missing keys deterministically resolve to 0! */
+                int64_t actual_r = 0;
                 if (ecsqm_json_get(avers, rk) && !ecsqm_json_get_int(avers, rk, &actual_r)) { g3_fail = true; break; }
                 if (rv->u.i != actual_r) { g3_fail = true; break; }
             }

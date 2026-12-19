@@ -5,6 +5,7 @@
  * Stage 0 (P0-4 Optimized): High-Speed C11 Zero-Leak Sanitizer
  * Features:
  *   - 65,536-slot open-addressing memoization cache for sub-token SHA-256 digest checks
+ *   - Arbitrary-length dynamic sub-token decomposition (eliminating 32-subtoken prefix padding bypass)
  *   - UTF-8 zero-width format stripper (U+200B..U+200F, U+2060, U+FEFF) & fullwidth ASCII normalizer
  *   - Single-pass C structural scanner for Windows/UNC/POSIX paths, RFC1918 (10/8, 172.16/12, 192.168/16),
  *     CGNAT (100.64/10), IPv6 ULA (/7 block), mesh VPN domains, internal tags, secrets, and symlinks.
@@ -90,16 +91,30 @@ static size_t normalize_line_nfkc_lite(const char *in, size_t in_len, char *out,
     return w;
 }
 
-void ecsqm_sanitize_compute_digest16(const char *token, char out17[17]) {
+static void compute_digest16_span(const char *token, size_t raw_len, char out17[17]) {
     if (!out17) return;
-    char norm[512];
-    size_t raw_len = token ? strlen(token) : 0;
     size_t start = 0;
     while (start < raw_len && isspace((unsigned char)token[start])) start++;
     while (raw_len > start && isspace((unsigned char)token[raw_len - 1])) raw_len--;
+    size_t slen = raw_len - start;
+
+    char stack_norm[512];
+    char *heap_norm = NULL;
+    char *norm = stack_norm;
+    size_t cap = sizeof(stack_norm);
+    if (slen + 4 > cap) {
+        cap = slen + 8;
+        heap_norm = (char *)malloc(cap);
+        if (!heap_norm) {
+            memset(out17, '0', 16);
+            out17[16] = '\0';
+            return;
+        }
+        norm = heap_norm;
+    }
 
     const char *src = token ? (token + start) : "";
-    size_t n = normalize_line_nfkc_lite(src, raw_len - start, norm, sizeof(norm));
+    size_t n = normalize_line_nfkc_lite(src, slen, norm, cap);
     for (size_t i = 0; i < n; ++i) {
         norm[i] = (char)tolower((unsigned char)norm[i]);
     }
@@ -107,6 +122,11 @@ void ecsqm_sanitize_compute_digest16(const char *token, char out17[17]) {
     ecsqm_sha256_hex(norm, n, hex65);
     memcpy(out17, hex65, 16);
     out17[16] = '\0';
+    free(heap_norm);
+}
+
+void ecsqm_sanitize_compute_digest16(const char *token, char out17[17]) {
+    compute_digest16_span(token ? token : "", token ? strlen(token) : 0, out17);
 }
 
 static bool digest16_is_denied(const char dig16[17], const char **extra, size_t extra_n) {
@@ -121,13 +141,63 @@ static bool digest16_is_denied(const char dig16[17], const char **extra, size_t 
     return false;
 }
 
-/* Per-scan 65,536-slot open-addressing memoization cache (eliminating global data race!) */
+/* Per-scan 65,536-slot open-addressing memoization cache */
 #define TOKEN_CACHE_SLOTS 65536U
 typedef struct {
     uint64_t hash;
     char     tok[96];
     uint8_t  state; /* 0=empty, 1=clean, 2=denied */
 } tok_cache_entry_t;
+
+typedef struct {
+    size_t off;
+    size_t len;
+} subtok_span_t;
+
+typedef struct {
+    subtok_span_t  stack_buf[64];
+    subtok_span_t *items;
+    size_t         cnt;
+    size_t         cap;
+} span_vec_t;
+
+static void span_vec_init(span_vec_t *v) {
+    v->items = v->stack_buf;
+    v->cnt = 0;
+    v->cap = 64;
+}
+
+static void span_vec_free(span_vec_t *v) {
+    if (v->items != v->stack_buf) {
+        free(v->items);
+        v->items = v->stack_buf;
+    }
+    v->cnt = 0;
+    v->cap = 64;
+}
+
+static bool span_vec_push(span_vec_t *v, size_t off, size_t len) {
+    if (len == 0) return true;
+    if (v->cnt == v->cap) {
+        if (v->cap > SIZE_MAX / (2 * sizeof(subtok_span_t))) return false;
+        size_t nc = v->cap * 2;
+        subtok_span_t *ni = NULL;
+        if (v->items == v->stack_buf) {
+            ni = (subtok_span_t *)malloc(nc * sizeof(subtok_span_t));
+            if (!ni) return false;
+            memcpy(ni, v->stack_buf, v->cnt * sizeof(subtok_span_t));
+        } else {
+            ni = (subtok_span_t *)realloc(v->items, nc * sizeof(subtok_span_t));
+            if (!ni) return false;
+        }
+        v->items = ni;
+        v->cap = nc;
+    }
+    v->items[v->cnt].off = off;
+    v->items[v->cnt].len = len;
+    v->cnt++;
+    return true;
+}
 
 static bool check_token_and_subtokens_denied(
     tok_cache_entry_t *cache,
@@ -156,7 +226,7 @@ static bool check_token_and_subtokens_denied(
     }
 
     char dig[17];
-    ecsqm_sanitize_compute_digest16(tok, dig);
+    compute_digest16_span(tok, tlen, dig);
     if (digest16_is_denied(dig, extra, extra_n)) {
         if (use_cache) {
             cache[slot].hash = h;
@@ -166,16 +236,19 @@ static bool check_token_and_subtokens_denied(
         return true;
     }
 
-    /* Split into atomic sub-tokens across '_', '-', camelCase, and alpha<->digit boundaries */
-    char parts[32][64];
-    size_t pcount = 0;
-    size_t cur_len = 0;
-    for (size_t i = 0; i < tlen && pcount < 32; ++i) {
+    /* Unbounded zero-copy span decomposition across '_', '-', camelCase, and alpha<->digit boundaries */
+    span_vec_t sv;
+    span_vec_init(&sv);
+
+    size_t cur_off = 0, cur_len = 0;
+    for (size_t i = 0; i < tlen; ++i) {
         char c = tok[i];
         if (c == '_' || c == '-') {
             if (cur_len > 0) {
-                parts[pcount][cur_len] = '\0';
-                pcount++;
+                if (!span_vec_push(&sv, cur_off, cur_len)) {
+                    span_vec_free(&sv);
+                    return true; /* Fail closed on OOM */
+                }
                 cur_len = 0;
             }
             continue;
@@ -185,51 +258,57 @@ static bool check_token_and_subtokens_denied(
                              (i + 1 < tlen && islower((unsigned char)tok[i + 1]))));
         bool digit_break = (cur_len > 0 && (isalpha((unsigned char)c) != 0) != (isalpha((unsigned char)tok[i - 1]) != 0));
         if (camel_break || digit_break) {
-            parts[pcount][cur_len] = '\0';
-            pcount++;
+            if (!span_vec_push(&sv, cur_off, cur_len)) {
+                span_vec_free(&sv);
+                return true;
+            }
+            cur_off = i;
             cur_len = 0;
-            if (pcount >= 32) break;
         }
-        if (cur_len + 1 < 64) {
-            parts[pcount][cur_len++] = c;
+        if (cur_len == 0) cur_off = i;
+        cur_len++;
+    }
+    if (cur_len > 0) {
+        if (!span_vec_push(&sv, cur_off, cur_len)) {
+            span_vec_free(&sv);
+            return true;
         }
     }
-    if (cur_len > 0 && pcount < 32) {
-        parts[pcount][cur_len] = '\0';
-        pcount++;
-    }
+
+    const subtok_span_t *spans = sv.items;
+    size_t pcount = sv.cnt;
 
     bool denied = false;
     for (size_t i = 0; i < pcount && !denied; ++i) {
-        if (strlen(parts[i]) >= 3) {
-            ecsqm_sanitize_compute_digest16(parts[i], dig);
+        if (spans[i].len >= 3) {
+            compute_digest16_span(tok + spans[i].off, spans[i].len, dig);
             if (digest16_is_denied(dig, extra, extra_n)) denied = true;
         }
     }
-    char joined[256];
+
+    ecsqm_buf_t joined;
+    ecsqm_buf_init(&joined);
     for (size_t width = 2; width <= 4 && !denied; ++width) {
         if (pcount < width) continue;
         for (size_t i = 0; i + width <= pcount && !denied; ++i) {
             const char seps[3] = { '-', '_', '\0' };
             for (int si = 0; si < 3 && !denied; ++si) {
-                joined[0] = '\0';
-                size_t jpos = 0;
+                ecsqm_buf_clear(&joined);
                 for (size_t k = 0; k < width; ++k) {
-                    if (k > 0 && seps[si] != '\0' && jpos + 1 < sizeof(joined)) {
-                        joined[jpos++] = seps[si];
+                    if (k > 0 && seps[si] != '\0') {
+                        if (!ecsqm_buf_append(&joined, &seps[si], 1)) { denied = true; break; }
                     }
-                    size_t pl = strlen(parts[i + k]);
-                    if (jpos + pl < sizeof(joined)) {
-                        memcpy(joined + jpos, parts[i + k], pl);
-                        jpos += pl;
-                    }
+                    if (!ecsqm_buf_append(&joined, tok + spans[i + k].off, spans[i + k].len)) { denied = true; break; }
                 }
-                joined[jpos] = '\0';
-                ecsqm_sanitize_compute_digest16(joined, dig);
-                if (digest16_is_denied(dig, extra, extra_n)) denied = true;
+                if (!denied && joined.data) {
+                    compute_digest16_span(joined.data, joined.len, dig);
+                    if (digest16_is_denied(dig, extra, extra_n)) denied = true;
+                }
             }
         }
     }
+    ecsqm_buf_free(&joined);
+    span_vec_free(&sv);
 
     if (use_cache) {
         cache[slot].hash = h;

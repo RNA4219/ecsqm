@@ -46,12 +46,17 @@ void ecsqm_buf_clear(ecsqm_buf_t *b) {
 }
 
 bool ecsqm_buf_reserve(ecsqm_buf_t *b, size_t extra) {
+    if (extra > SIZE_MAX - b->len - 1) return false;
     size_t need = b->len + extra + 1;
     if (need <= b->cap) {
         return true;
     }
     size_t new_cap = b->cap ? b->cap * 2 : 256;
     while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = need;
+            break;
+        }
         new_cap *= 2;
     }
     char *p = (char *)realloc(b->data, new_cap);
@@ -155,35 +160,77 @@ char *ecsqm_read_file_utf8(const char *path, size_t *out_len) {
     return buf;
 }
 
-bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_t len, bool append, bool fsync_disk) {
-    if (!path || !*path) return false;
-    FILE *fp = fopen(path, append ? "ab" : "wb");
-    if (!fp) return false;
+static bool write_and_sync_fp(FILE *fp, const char *data, size_t len, bool fsync_disk) {
     if (len > 0 && fwrite(data, 1, len, fp) != len) {
-        fclose(fp);
         return false;
     }
     if (fflush(fp) != 0) {
-        fclose(fp);
         return false;
     }
     if (fsync_disk) {
 #ifdef _WIN32
         int fd = _fileno(fp);
-        if (fd >= 0) {
-            HANDLE h = (HANDLE)_get_osfhandle(fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                FlushFileBuffers(h);
-            }
-        }
+        if (fd < 0) return false;
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        if (h == INVALID_HANDLE_VALUE || !FlushFileBuffers(h)) return false;
 #else
         int fd = fileno(fp);
-        if (fd >= 0) {
-            (void)fsync(fd);
-        }
+        if (fd < 0 || fsync(fd) != 0) return false;
 #endif
     }
-    fclose(fp);
+    return true;
+}
+
+bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_t len, bool append, bool fsync_disk) {
+    if (!path || !*path) return false;
+    if (append) {
+        FILE *fp = fopen(path, "ab");
+        if (!fp) return false;
+        bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
+        if (fclose(fp) != 0) ok = false;
+        return ok;
+    }
+
+    /* True atomic replacement via sibling temp file + fsync + atomic rename */
+    ecsqm_buf_t tmp_path;
+    ecsqm_buf_init(&tmp_path);
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    if (!ecsqm_buf_printf(&tmp_path, "%s.tmp.%lu", path, pid)) {
+        ecsqm_buf_free(&tmp_path);
+        return false;
+    }
+
+    FILE *fp = fopen(tmp_path.data, "wb");
+    if (!fp) {
+        ecsqm_buf_free(&tmp_path);
+        return false;
+    }
+    bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) {
+        remove(tmp_path.data);
+        ecsqm_buf_free(&tmp_path);
+        return false;
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path.data, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        remove(tmp_path.data);
+        ecsqm_buf_free(&tmp_path);
+        return false;
+    }
+#else
+    if (rename(tmp_path.data, path) != 0) {
+        remove(tmp_path.data);
+        ecsqm_buf_free(&tmp_path);
+        return false;
+    }
+#endif
+    ecsqm_buf_free(&tmp_path);
     return true;
 }
 

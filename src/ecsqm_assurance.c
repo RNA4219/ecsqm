@@ -3,10 +3,10 @@
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
  *
  * Stage 4 (C11 Native + P1-1 O(|V|+|J|) Dowling-Gallier Horn-Worklist Optimization):
- *   - 3-Valued Well-Founded Semantics JTMS/ATMS Living Assurance Graph
+ *   - 3-Valued Well-Founded Semantics JTMS/ATMS Living Assurance Graph (Unbounded dynamic antecedent lists)
  *   - QEG `gate-input.json` Import & Fail-Closed Round-Trip Export + GAH Export
- *   - SHA-256 Hash-Chained Premise Revocation Journal
- *   - Non-Majority Multi-Agent Deliverable Synthesizer
+ *   - SHA-256 Hash-Chained Premise Revocation Journal with Fail-Closed Disk Write Verification
+ *   - Non-Majority Multi-Agent Deliverable Synthesizer (Unbounded dynamic per-topic grouping)
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
@@ -89,23 +89,32 @@ static int ag_add_node(ag_graph_t *g, const ag_node_t *n) {
     return (int)(g->node_cnt++);
 }
 
-static void ag_add_rule(ag_graph_t *g, int cons, const int *in_arr, size_t in_n, const int *out_arr, size_t out_n) {
-    if (cons < 0) return;
+static bool ag_add_rule(ag_graph_t *g, int cons, const int *in_arr, size_t in_n, const int *out_arr, size_t out_n) {
+    if (cons < 0) return false;
     if (g->rule_cnt == g->rule_cap) {
         size_t nc = g->rule_cap ? g->rule_cap * 2 : 32;
         ag_rule_t *nr = (ag_rule_t *)realloc(g->rules, nc * sizeof(ag_rule_t));
-        if (!nr) return;
+        if (!nr) return false;
         g->rules = nr;
         g->rule_cap = nc;
     }
+    int *il = in_n ? (int *)malloc(in_n * sizeof(int)) : NULL;
+    int *ol = out_n ? (int *)malloc(out_n * sizeof(int)) : NULL;
+    if ((in_n && !il) || (out_n && !ol)) {
+        free(il);
+        free(ol);
+        return false;
+    }
+    if (in_n) memcpy(il, in_arr, in_n * sizeof(int));
+    if (out_n) memcpy(ol, out_arr, out_n * sizeof(int));
+
     ag_rule_t *r = &g->rules[g->rule_cnt++];
     r->consequent = cons;
     r->in_cnt = in_n;
-    r->in_list = in_n ? (int *)malloc(in_n * sizeof(int)) : NULL;
-    if (in_n && r->in_list) memcpy(r->in_list, in_arr, in_n * sizeof(int));
+    r->in_list = il;
     r->out_cnt = out_n;
-    r->out_list = out_n ? (int *)malloc(out_n * sizeof(int)) : NULL;
-    if (out_n && r->out_list) memcpy(r->out_list, out_arr, out_n * sizeof(int));
+    r->out_list = ol;
+    return true;
 }
 
 static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
@@ -127,7 +136,7 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
                 snprintf(n.exec_mode, sizeof(n.exec_mode), "%s", em);
                 n.ev_passed = true;
                 (void)ecsqm_json_get_bool_strict(a, "passed", &n.ev_passed);
-                if (*n.id) ag_add_node(g, &n);
+                if (*n.id && ag_add_node(g, &n) < 0) return false;
             }
         }
         const ecsqm_json_t *qnodes = ecsqm_json_get(qgraph, "nodes");
@@ -144,7 +153,7 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
                     n.kind = AN_PREMISE;
                     snprintf(n.premise_status, sizeof(n.premise_status), "%s", ecsqm_json_get_str(qn, "status", "valid"));
                     n.entrenchment = 1;
-                    ag_add_node(g, &n);
+                    if (ag_add_node(g, &n) < 0) return false;
                     continue;
                 }
                 ag_node_t cn; memset(&cn, 0, sizeof(cn));
@@ -155,51 +164,59 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
                 snprintf(cn.criticality, sizeof(cn.criticality), "%s",
                          (strcmp(sev, "critical") == 0 || strcmp(sev, "high") == 0 || strcmp(sev, "P0") == 0) ? "critical" : "standard");
                 int c_idx = ag_add_node(g, &cn);
+                if (c_idx < 0) return false;
 
-                int sups[64];
-                size_t sup_n = 0;
                 const ecsqm_json_t *sa = ecsqm_json_get(qn, "sourceArtifactIds");
-                bool q_claimed = false;
-                (void)ecsqm_json_get_bool_strict(qn, "claimed", &q_claimed);
-                if (sa && sa->kind == ECSQM_JSON_ARR) {
-                    for (size_t j = 0; j < sa->u.arr.count && sup_n < 64; ++j) {
-                        const char *aid = sa->u.arr.items[j]->kind == ECSQM_JSON_STR ? sa->u.arr.items[j]->u.s.ptr : "";
-                        if (!*aid) continue;
-                        int a_idx = ag_find_node(g, aid);
-                        if (a_idx < 0) {
-                            ag_node_t en; memset(&en, 0, sizeof(en));
-                            snprintf(en.id, sizeof(en.id), "%s", aid);
-                            snprintf(en.label, sizeof(en.label), "%s", aid);
-                            en.kind = AN_EVIDENCE;
-                            snprintf(en.exec_mode, sizeof(en.exec_mode), "real");
-                            en.ev_passed = q_claimed;
-                            a_idx = ag_add_node(g, &en);
-                        }
-                        sups[sup_n++] = a_idx;
-                    }
-                }
                 const ecsqm_json_t *tr = ecsqm_json_get(qn, "traceability");
                 const ecsqm_json_t *asms = tr ? ecsqm_json_get(tr, "assumptions") : NULL;
-                if (asms && asms->kind == ECSQM_JSON_ARR) {
-                    for (size_t j = 0; j < asms->u.arr.count && sup_n < 64; ++j) {
-                        const ecsqm_json_t *am = asms->u.arr.items[j];
-                        const char *pid = am->kind == ECSQM_JSON_OBJ ? ecsqm_json_get_str(am, "id", "") : (am->kind == ECSQM_JSON_STR ? am->u.s.ptr : "");
-                        const char *pst = am->kind == ECSQM_JSON_OBJ ? ecsqm_json_get_str(am, "status", "valid") : "valid";
-                        if (!*pid) continue;
-                        int p_idx = ag_find_node(g, pid);
-                        if (p_idx < 0) {
-                            ag_node_t pn; memset(&pn, 0, sizeof(pn));
-                            snprintf(pn.id, sizeof(pn.id), "%s", pid);
-                            snprintf(pn.label, sizeof(pn.label), "%s", pid);
-                            pn.kind = AN_PREMISE;
-                            snprintf(pn.premise_status, sizeof(pn.premise_status), "%s", pst);
-                            pn.entrenchment = 1;
-                            p_idx = ag_add_node(g, &pn);
-                        }
-                        sups[sup_n++] = p_idx;
+                size_t sa_cnt = (sa && sa->kind == ECSQM_JSON_ARR) ? sa->u.arr.count : 0;
+                size_t as_cnt = (asms && asms->kind == ECSQM_JSON_ARR) ? asms->u.arr.count : 0;
+                size_t sup_cap = sa_cnt + as_cnt;
+                int *sups = sup_cap ? (int *)malloc(sup_cap * sizeof(int)) : NULL;
+                if (sup_cap && !sups) return false;
+
+                size_t sup_n = 0;
+                bool q_claimed = false;
+                (void)ecsqm_json_get_bool_strict(qn, "claimed", &q_claimed);
+                for (size_t j = 0; j < sa_cnt; ++j) {
+                    const char *aid = sa->u.arr.items[j]->kind == ECSQM_JSON_STR ? sa->u.arr.items[j]->u.s.ptr : "";
+                    if (!*aid) continue;
+                    int a_idx = ag_find_node(g, aid);
+                    if (a_idx < 0) {
+                        ag_node_t en; memset(&en, 0, sizeof(en));
+                        snprintf(en.id, sizeof(en.id), "%s", aid);
+                        snprintf(en.label, sizeof(en.label), "%s", aid);
+                        en.kind = AN_EVIDENCE;
+                        snprintf(en.exec_mode, sizeof(en.exec_mode), "real");
+                        en.ev_passed = q_claimed;
+                        a_idx = ag_add_node(g, &en);
+                        if (a_idx < 0) { free(sups); return false; }
                     }
+                    sups[sup_n++] = a_idx;
                 }
-                if (sup_n > 0) ag_add_rule(g, c_idx, sups, sup_n, NULL, 0);
+                for (size_t j = 0; j < as_cnt; ++j) {
+                    const ecsqm_json_t *am = asms->u.arr.items[j];
+                    const char *pid = am->kind == ECSQM_JSON_OBJ ? ecsqm_json_get_str(am, "id", "") : (am->kind == ECSQM_JSON_STR ? am->u.s.ptr : "");
+                    const char *pst = am->kind == ECSQM_JSON_OBJ ? ecsqm_json_get_str(am, "status", "valid") : "valid";
+                    if (!*pid) continue;
+                    int p_idx = ag_find_node(g, pid);
+                    if (p_idx < 0) {
+                        ag_node_t pn; memset(&pn, 0, sizeof(pn));
+                        snprintf(pn.id, sizeof(pn.id), "%s", pid);
+                        snprintf(pn.label, sizeof(pn.label), "%s", pid);
+                        pn.kind = AN_PREMISE;
+                        snprintf(pn.premise_status, sizeof(pn.premise_status), "%s", pst);
+                        pn.entrenchment = 1;
+                        p_idx = ag_add_node(g, &pn);
+                        if (p_idx < 0) { free(sups); return false; }
+                    }
+                    sups[sup_n++] = p_idx;
+                }
+                if (sup_n > 0 && !ag_add_rule(g, c_idx, sups, sup_n, NULL, 0)) {
+                    free(sups);
+                    return false;
+                }
+                free(sups);
             }
         }
         return true;
@@ -226,7 +243,7 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
         n.entrenchment = 1;
         (void)ecsqm_json_get_int(rn, "entrenchment", &n.entrenchment);
         if (!*n.id) return false;
-        ag_add_node(g, &n);
+        if (ag_add_node(g, &n) < 0) return false;
     }
 
     const ecsqm_json_t *justs = ecsqm_json_get(payload, "justifications");
@@ -235,35 +252,46 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
             const ecsqm_json_t *rj = justs->u.arr.items[i];
             int c_idx = ag_find_node(g, ecsqm_json_get_str(rj, "consequent", ""));
             if (c_idx < 0) return false;
-            int in_a[64], out_a[64];
-            size_t in_n = 0, out_n = 0;
             const ecsqm_json_t *il = ecsqm_json_get(rj, "in_list");
             const ecsqm_json_t *ol = ecsqm_json_get(rj, "out_list");
-            if (il && il->kind == ECSQM_JSON_ARR) {
-                for (size_t j = 0; j < il->u.arr.count && in_n < 64; ++j) {
-                    int idx = ag_find_node(g, il->u.arr.items[j]->kind == ECSQM_JSON_STR ? il->u.arr.items[j]->u.s.ptr : "");
-                    if (idx < 0) return false;
-                    in_a[in_n++] = idx;
-                }
+            if (il && il->kind != ECSQM_JSON_ARR) return false;
+            if (ol && ol->kind != ECSQM_JSON_ARR) return false;
+
+            size_t in_cap = il ? il->u.arr.count : 0;
+            size_t out_cap = ol ? ol->u.arr.count : 0;
+            int *in_a = in_cap ? (int *)malloc(in_cap * sizeof(int)) : NULL;
+            int *out_a = out_cap ? (int *)malloc(out_cap * sizeof(int)) : NULL;
+            if ((in_cap && !in_a) || (out_cap && !out_a)) {
+                free(in_a); free(out_a);
+                return false;
             }
-            if (ol && ol->kind == ECSQM_JSON_ARR) {
-                for (size_t j = 0; j < ol->u.arr.count && out_n < 64; ++j) {
-                    int idx = ag_find_node(g, ol->u.arr.items[j]->kind == ECSQM_JSON_STR ? ol->u.arr.items[j]->u.s.ptr : "");
-                    if (idx < 0) return false;
-                    out_a[out_n++] = idx;
-                }
+            size_t in_n = 0, out_n = 0;
+            for (size_t j = 0; j < in_cap; ++j) {
+                int idx = ag_find_node(g, il->u.arr.items[j]->kind == ECSQM_JSON_STR ? il->u.arr.items[j]->u.s.ptr : "");
+                if (idx < 0) { free(in_a); free(out_a); return false; }
+                in_a[in_n++] = idx;
             }
-            ag_add_rule(g, c_idx, in_a, in_n, out_a, out_n);
+            for (size_t j = 0; j < out_cap; ++j) {
+                int idx = ag_find_node(g, ol->u.arr.items[j]->kind == ECSQM_JSON_STR ? ol->u.arr.items[j]->u.s.ptr : "");
+                if (idx < 0) { free(in_a); free(out_a); return false; }
+                out_a[out_n++] = idx;
+            }
+            bool ok = ag_add_rule(g, c_idx, in_a, in_n, out_a, out_n);
+            free(in_a);
+            free(out_a);
+            if (!ok) return false;
         }
     }
 
     const ecsqm_json_t *ngs = ecsqm_json_get(payload, "nogoods");
     if (ngs && ngs->kind == ECSQM_JSON_ARR) {
         g->nogoods = (ag_nogood_t *)calloc(ngs->u.arr.count, sizeof(ag_nogood_t));
+        if (ngs->u.arr.count > 0 && !g->nogoods) return false;
         for (size_t i = 0; i < ngs->u.arr.count; ++i) {
             const ecsqm_json_t *ng = ngs->u.arr.items[i];
             if (ng->kind != ECSQM_JSON_ARR || ng->u.arr.count == 0) continue;
             g->nogoods[g->ng_cnt].nodes = (int *)malloc(ng->u.arr.count * sizeof(int));
+            if (!g->nogoods[g->ng_cnt].nodes) return false;
             size_t k = 0;
             for (size_t j = 0; j < ng->u.arr.count; ++j) {
                 int idx = ag_find_node(g, ng->u.arr.items[j]->kind == ECSQM_JSON_STR ? ng->u.arr.items[j]->u.s.ptr : "");
@@ -276,7 +304,7 @@ static bool ag_load_from_json(ag_graph_t *g, const ecsqm_json_t *payload) {
     return true;
 }
 
-/* P1-1: O(|V|+|J|) Linear-Time Dowling-Gallier Horn Worklist Monotonic Closure! */
+/* P1-1: O(|V|+|J|) Linear-Time Dowling-Gallier Horn Worklist Monotonic Closure */
 static void ag_horn_worklist_closure(
     const ag_graph_t *g,
     const bool *base_in,
@@ -538,7 +566,7 @@ int ecsqm_cmd_assurance_case_json(
     }
     ecsqm_buf_puts(&rev_arr, "]");
 
-    /* Hash-chained append-only revocation journal */
+    /* Hash-chained append-only revocation journal (line-by-line JSON parse for tamper-free prev_sha) */
     char prev_sha[65];
     memset(prev_sha, '0', 64);
     prev_sha[64] = '\0';
@@ -546,15 +574,25 @@ int ecsqm_cmd_assurance_case_json(
         size_t jlen = 0;
         char *jraw = ecsqm_read_file_utf8(journal_path, &jlen);
         if (jraw) {
-            const char *last_key = strstr(jraw, "\"entry_sha256\":\"");
-            while (last_key) {
-                const char *nxt = strstr(last_key + 16, "\"entry_sha256\":\"");
-                if (!nxt) break;
-                last_key = nxt;
-            }
-            if (last_key && strlen(last_key) >= 16 + 64) {
-                memcpy(prev_sha, last_key + 16, 64);
-                prev_sha[64] = '\0';
+            const char *p = jraw;
+            char perr[128];
+            while (*p) {
+                const char *nl = strchr(p, '\n');
+                size_t l = nl ? (size_t)(nl - p) : strlen(p);
+                if (l > 0 && p[l - 1] == '\r') l--;
+                if (l > 2) {
+                    ecsqm_json_t *jrow = ecsqm_json_parse(p, l, false, perr, sizeof(perr));
+                    if (jrow && jrow->kind == ECSQM_JSON_OBJ) {
+                        const char *esha = ecsqm_json_get_str(jrow, "entry_sha256", "");
+                        if (strlen(esha) == 64) {
+                            memcpy(prev_sha, esha, 64);
+                            prev_sha[64] = '\0';
+                        }
+                    }
+                    ecsqm_json_free(jrow);
+                }
+                if (!nl) break;
+                p = nl + 1;
             }
             free(jraw);
         }
@@ -573,8 +611,17 @@ int ecsqm_cmd_assurance_case_json(
         ecsqm_buf_t jline;
         ecsqm_buf_init(&jline);
         ecsqm_buf_printf(&jline, "{\"entry_sha256\":\"%s\",\"core\":%s}\n", entry_sha, jcore.data);
-        ecsqm_write_file_atomic_or_append(journal_path, jline.data, jline.len, true, true);
+        bool wrote = ecsqm_write_file_atomic_or_append(journal_path, jline.data, jline.len, true, true);
         ecsqm_buf_free(&jline);
+        if (!wrote) {
+            if (err_buf) snprintf(err_buf, err_cap, "Failed persisting fsynced revocation journal '%s'", journal_path);
+            ecsqm_buf_free(&rev_arr);
+            ecsqm_buf_free(&jcore);
+            free(ev_before.is_in); free(ev_before.is_out);
+            free(ev_after.is_in); free(ev_after.is_out);
+            ag_free(&g);
+            return ECSQM_EXIT_FAIL;
+        }
     }
 
     ecsqm_buf_printf(json_out,
@@ -633,6 +680,10 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
     size_t n = dels->u.arr.count;
     syn_cand_t *cands = (syn_cand_t *)calloc(n ? n : 1, sizeof(syn_cand_t));
     uint64_t *dedup = (uint64_t *)calloc(n ? n : 1, sizeof(uint64_t));
+    if (!cands || !dedup) {
+        free(cands); free(dedup);
+        return ECSQM_EXIT_USAGE;
+    }
     size_t cand_n = 0, dup_rm = 0, stale_rm = 0, counter_ev_cnt = 0;
 
     for (size_t i = 0; i < n; ++i) {
@@ -688,8 +739,13 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
         cand_n++;
     }
 
-    /* Group by distinct topics */
+    /* Group by distinct topics dynamically (never overflowing into duplicate JSON topic keys!) */
     bool *used = (bool *)calloc(cand_n ? cand_n : 1, sizeof(bool));
+    syn_cand_t *grp = (syn_cand_t *)malloc((cand_n ? cand_n : 1) * sizeof(syn_cand_t));
+    if (!used || !grp) {
+        free(cands); free(dedup); free(used); free(grp);
+        return ECSQM_EXIT_USAGE;
+    }
     size_t resolved_cnt = 0, held_cnt = 0, dissent_cnt = counter_ev_cnt;
 
     ecsqm_buf_t topics_json;
@@ -699,9 +755,8 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
 
     for (size_t i = 0; i < cand_n; ++i) {
         if (used[i]) continue;
-        syn_cand_t grp[128];
         size_t gn = 0;
-        for (size_t j = i; j < cand_n && gn < 128; ++j) {
+        for (size_t j = i; j < cand_n; ++j) {
             if (!used[j] && strcmp(cands[j].topic, cands[i].topic) == 0) {
                 used[j] = true;
                 grp[gn++] = cands[j];
@@ -755,6 +810,6 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
         resolved_cnt, held_cnt, dup_rm, stale_rm, dissent_cnt, topics_json.data);
 
     ecsqm_buf_free(&topics_json);
-    free(cands); free(dedup); free(used);
+    free(grp); free(cands); free(dedup); free(used);
     return held_cnt == 0 ? ECSQM_EXIT_OK : ECSQM_EXIT_HOLD;
 }

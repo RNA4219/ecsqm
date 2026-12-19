@@ -700,3 +700,45 @@ bool ecsqm_build_gah_request_json(
     ecsqm_buf_free(&tmp);
     return ok;
 }
+
+/* Strip leading `<think>...</think>` ONLY when `<think>` precedes the opening `{`!
+ * Never jump past `{` when literal `"</think>"` appears inside a JSON string value.
+ */
+ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content) {
+    if (!raw_content) return NULL;
+    const char *scan = raw_content;
+    while (*scan && isspace((unsigned char)*scan)) scan++;
+    const char *first_brace = strchr(scan, '{');
+    const char *think_open  = strstr(scan, "<think>");
+    if (think_open && (!first_brace || think_open < first_brace)) {
+        const char *think_close = strstr(think_open, "</think>");
+        if (think_close) scan = think_close + 8;
+    }
+
+    for (const char *s = strchr(scan, '{'); s != NULL; s = strchr(s + 1, '{')) {
+        int depth = 0;
+        bool in_str = false, esc = false;
+        for (const char *q = s; *q; ++q) {
+            char c = *q;
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{') depth++;
+                else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        char err[128];
+                        ecsqm_json_t *obj = ecsqm_json_parse(s, (size_t)(q - s + 1), false, err, sizeof(err));
+                        if (obj && obj->kind == ECSQM_JSON_OBJ) return obj;
+                        ecsqm_json_free(obj);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}

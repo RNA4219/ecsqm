@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
 # Copyright (c) 2026 R_N_A (Original developer: RNA4219)
 cmake_minimum_required(VERSION 3.16)
-project(ecsqm VERSION 0.2.0 LANGUAGES C)
+project(ecsqm VERSION 0.2.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

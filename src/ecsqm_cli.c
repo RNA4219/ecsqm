@@ -4,7 +4,8 @@
  *
  * Stage 5 & Unified CLI (C11 Native):
  *   - Zero-Dependency Native Winsock2 / POSIX Socket HTTP/1.1 Local LLM Batch Runner (`local-batch`)
- *     with C11 WAL Resumable Checkpointing, Context Safety Floor, and Bidirectional Position-Swap
+ *     with C11 WAL Resumable Checkpointing, Context Safety Floor, Safe Leading `<think>` Stripper,
+ *     and Genuine Bidirectional A/B & B/A Position-Swap Neutralization
  *   - Canonical `ecsqm.report.v1` JSON Envelope Emitter & All 15 CLI Subcommands
  */
 #ifdef _WIN32
@@ -261,13 +262,21 @@ static int native_http_post_json(
         ecsqm_buf_free(&raw);
         return -1;
     }
-    int status_code = atoi(raw.data + 9);
-    const char *hdr_end = strstr(raw.data, "\r\n\r\n");
+    const char *resp_start = raw.data;
+    int status_code = atoi(resp_start + 9);
+    const char *hdr_end = strstr(resp_start, "\r\n\r\n");
     if (!hdr_end) { ecsqm_buf_free(&raw); return -1; }
+    /* Handle interim HTTP/1.1 100 Continue headers cleanly */
+    while (status_code == 100 && strncmp(hdr_end + 4, "HTTP/1.", 7) == 0) {
+        resp_start = hdr_end + 4;
+        status_code = atoi(resp_start + 9);
+        hdr_end = strstr(resp_start, "\r\n\r\n");
+        if (!hdr_end) { ecsqm_buf_free(&raw); return -1; }
+    }
     const char *bstart = hdr_end + 4;
     size_t blen = raw.len - (size_t)(bstart - raw.data);
 
-    if (header_has_chunked_te(raw.data, hdr_end)) {
+    if (header_has_chunked_te(resp_start, hdr_end)) {
         const char *cp = bstart;
         const char *cend = bstart + blen;
         bool saw_zero_chunk = false;
@@ -278,11 +287,12 @@ static int native_http_post_json(
             char *nextp = NULL;
             unsigned long long csz = strtoull(cp, &nextp, 16);
             if (errno == ERANGE || !nextp || nextp == cp) { ecsqm_buf_free(&raw); return -1; }
+            while (nextp < cend && (*nextp == ' ' || *nextp == '\t')) nextp++;
+            if (nextp >= cend || (*nextp != '\r' && *nextp != ';')) { ecsqm_buf_free(&raw); return -1; }
             const char *crlf = strstr(nextp, "\r\n");
             if (!crlf || crlf > cend) { ecsqm_buf_free(&raw); return -1; }
             cp = crlf + 2;
             if (csz == 0) { saw_zero_chunk = true; break; }
-            /* Overflow-safe bounds check (never evaluate cp + csz before verifying csz <= cend - cp!) */
             if (csz > (unsigned long long)(cend - cp)) { ecsqm_buf_free(&raw); return -1; }
             if (!ecsqm_buf_append(resp_body, cp, (size_t)csz)) { ecsqm_buf_free(&raw); return -1; }
             cp += (size_t)csz;
@@ -295,41 +305,6 @@ static int native_http_post_json(
     }
     ecsqm_buf_free(&raw);
     return status_code;
-}
-
-static ecsqm_json_t *extract_llm_json_object(const char *raw_content) {
-    if (!raw_content) return NULL;
-    const char *scan = raw_content;
-    const char *think_close = strstr(scan, "</think>");
-    if (think_close) scan = think_close + 8;
-
-    /* Balanced '{' ... '}' scanner respecting JSON strings and escapes */
-    for (const char *s = strchr(scan, '{'); s != NULL; s = strchr(s + 1, '{')) {
-        int depth = 0;
-        bool in_str = false, esc = false;
-        for (const char *q = s; *q; ++q) {
-            char c = *q;
-            if (in_str) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') in_str = false;
-            } else {
-                if (c == '"') in_str = true;
-                else if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) {
-                        char err[128];
-                        ecsqm_json_t *obj = ecsqm_json_parse(s, (size_t)(q - s + 1), false, err, sizeof(err));
-                        if (obj && obj->kind == ECSQM_JSON_OBJ) return obj;
-                        ecsqm_json_free(obj);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    return NULL;
 }
 
 static ecsqm_json_t *call_local_llm_structured(
@@ -394,7 +369,7 @@ static ecsqm_json_t *call_local_llm_structured(
             const ecsqm_json_t *msg = ecsqm_json_get(choices->u.arr.items[0], "message");
             content = ecsqm_json_get_str(msg, "content", "");
         }
-        ecsqm_json_t *parsed = extract_llm_json_object(content);
+        ecsqm_json_t *parsed = ecsqm_extract_llm_json_object(content);
         ecsqm_json_free(env);
         ecsqm_buf_free(&sys_pinned);
         return parsed;
@@ -413,11 +388,20 @@ int ecsqm_cmd_local_batch_json(
     char *err_buf,
     size_t err_cap
 ) {
-    (void)max_concurrency;
+    if (max_concurrency < 1) {
+        if (err_buf) snprintf(err_buf, err_cap, "max_concurrency must be >= 1");
+        return ECSQM_EXIT_USAGE;
+    }
     const char *batch_id = ecsqm_json_get_str(payload, "batch_id", "");
     const ecsqm_json_t *items = ecsqm_json_get(payload, "items");
     if (!*batch_id || !items || items->kind != ECSQM_JSON_ARR || items->u.arr.count == 0) {
         if (err_buf) snprintf(err_buf, err_cap, "local-batch requires batch_id and non-empty items array");
+        return ECSQM_EXIT_USAGE;
+    }
+
+    bool do_swap = false;
+    if (ecsqm_json_get(payload, "position_swap") && !ecsqm_json_get_bool_strict(payload, "position_swap", &do_swap)) {
+        if (err_buf) snprintf(err_buf, err_cap, "position_swap must be strict bool");
         return ECSQM_EXIT_USAGE;
     }
 
@@ -436,8 +420,8 @@ int ecsqm_cmd_local_batch_json(
         return ECSQM_EXIT_FAIL;
     }
 
-    size_t tot = items->u.arr.count, resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0;
-    double *lats = (double *)calloc(tot, sizeof(double));
+    size_t tot = items->u.arr.count, resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0, swap_flips = 0;
+    double *lats = (double *)calloc(tot * 2 + 1, sizeof(double));
     if (!lats) { ecsqm_json_free(done_map); return ECSQM_EXIT_FAIL; }
 
     for (size_t i = 0; i < tot; ++i) {
@@ -462,13 +446,21 @@ int ecsqm_cmd_local_batch_json(
         const char *scen = ecsqm_json_get_str(it, "scenario", "");
         const char *rub  = ecsqm_json_get_str(it, "rubric", "Verify preconditions, invariants, and holding conditions.");
         const char *cand = ecsqm_json_get_str(it, "candidate_response", "");
+        const char *cand_b = ecsqm_json_get_str(it, "baseline_response", "");
 
         ecsqm_buf_t up;
         ecsqm_buf_init(&up);
-        ecsqm_buf_printf(&up,
-            "Scenario:\n%s\n\nRubric:\n%s\n\nCandidate Specification:\n%s\n\n"
-            "Respond ONLY with JSON: {\"primary_pass\": 0 or 1, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
-            scen, rub, cand);
+        if (do_swap && *cand_b) {
+            ecsqm_buf_printf(&up,
+                "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
+                "Respond ONLY with JSON: {\"primary_pass\": 1 if Option 1 strictly beats or matches Option 2 else 0, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                scen, rub, cand, cand_b);
+        } else {
+            ecsqm_buf_printf(&up,
+                "Scenario:\n%s\n\nRubric:\n%s\n\nCandidate Specification:\n%s\n\n"
+                "Respond ONLY with JSON: {\"primary_pass\": 0 or 1, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                scen, rub, cand);
+        }
 
         double lat = 0.0;
         ecsqm_json_t *ans = call_local_llm_structured(
@@ -494,6 +486,44 @@ int ecsqm_cmd_local_batch_json(
             if (err_buf) snprintf(err_buf, err_cap, "LLM response on item '%s' missing valid primary_pass {0,1} or confidence_bp [0..10000]", iid);
             return ECSQM_EXIT_FAIL;
         }
+
+        bool pos_consistent = true;
+        if (do_swap && *cand_b) {
+            ecsqm_buf_t up_ba;
+            ecsqm_buf_init(&up_ba);
+            ecsqm_buf_printf(&up_ba,
+                "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
+                "Respond ONLY with JSON: {\"primary_pass\": 1 if Option 2 strictly beats or matches Option 1 else 0, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                scen, rub, cand_b, cand);
+            double lat_ba = 0.0;
+            ecsqm_json_t *ans_ba = call_local_llm_structured(
+                base_url, model, max_toks, temp,
+                "You are an Epistemic QA Primary Evaluator.", up_ba.data, &lat_ba);
+            ecsqm_buf_free(&up_ba);
+            if (!ans_ba) {
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                if (err_buf) snprintf(err_buf, err_cap, "Local LLM reverse position-swap call failed on item '%s'", iid);
+                return ECSQM_EXIT_FAIL;
+            }
+            int64_t ppass_ba = -1;
+            bool ok_ba = ecsqm_json_get_int(ans_ba, "primary_pass", &ppass_ba) && (ppass_ba == 0 || ppass_ba == 1);
+            if (!ok_ba && ecsqm_json_get_bool_strict(ans_ba, "primary_pass", &pb_bool)) {
+                ppass_ba = pb_bool ? 1 : 0;
+                ok_ba = true;
+            }
+            ecsqm_json_free(ans_ba);
+            if (!ok_ba) {
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                return ECSQM_EXIT_FAIL;
+            }
+            if (lat_ba > 0.0) lats[n_lat++] = lat_ba;
+            if (ppass != ppass_ba) {
+                pos_consistent = false;
+                ppass = 0; /* Neutralize inconsistent position-flip verdict fail-closed */
+                swap_flips++;
+            }
+        }
+
         const char *rat = ecsqm_json_get_str(ans, "rationale", "");
         qa_cnt++;
         if (ppass == 1) qa_pass++;
@@ -504,8 +534,8 @@ int ecsqm_cmd_local_batch_json(
         ecsqm_buf_init(&rec);
         ecsqm_buf_puts(&rec, "{\"batch_id\":"); ecsqm_buf_append_json_str(&rec, batch_id);
         ecsqm_buf_puts(&rec, ",\"item_id\":"); ecsqm_buf_append_json_str(&rec, iid);
-        ecsqm_buf_printf(&rec, ",\"kind\":\"qa_eval\",\"primary_pass\":%lld,\"confidence_bp\":%lld,\"latency_ms\":%.3f,\"rationale\":",
-                         (long long)ppass, (long long)cbp, lat);
+        ecsqm_buf_printf(&rec, ",\"kind\":\"qa_eval\",\"primary_pass\":%lld,\"position_consistent\":%s,\"confidence_bp\":%lld,\"latency_ms\":%.3f,\"rationale\":",
+                         (long long)ppass, pos_consistent ? "true" : "false", (long long)cbp, lat);
         ecsqm_buf_append_json_str(&rec, rat);
         ecsqm_buf_puts(&rec, "}");
 
@@ -542,9 +572,10 @@ int ecsqm_cmd_local_batch_json(
     ecsqm_buf_append_json_str(json_out, batch_id);
     ecsqm_buf_printf(json_out,
         ",\"total_items\":%zu,\"executed_now\":%zu,\"resumed_from_checkpoint\":%zu,"
+        "\"effective_concurrency\":1,\"position_swap_flips\":%zu,"
         "\"qa_eval_count\":%zu,\"qa_eval_primary_pass_rate\":%.5f,"
         "\"empirical_mean_latency_ms\":%.3f,\"empirical_service_cv_cs\":%.5f}",
-        tot, executed, resumed, qa_cnt, qa_cnt ? ((double)qa_pass / (double)qa_cnt) : 0.0, mean_l, cs_cv);
+        tot, executed, resumed, swap_flips, qa_cnt, qa_cnt ? ((double)qa_pass / (double)qa_cnt) : 0.0, mean_l, cs_cv);
     return ECSQM_EXIT_OK;
 }
 

@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define ECSQM_VERSION "0.2.0-c11"
+#define ECSQM_VERSION "0.2.1-c11"
 #define ECSQM_SCHEMA_VERSION "ecsqm.report.v1"
 
 #define ECSQM_EXIT_OK    0
@@ -180,6 +180,17 @@ int ecsqm_audit_public_tree_json(
 
 int ecsqm_cmd_control_gate_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out, char *err_buf, size_t err_cap);
 int ecsqm_wal_ledger_self_test(char *err_buf, size_t err_cap);
+int ecsqm_wal_commit_disk_json(
+    const char *disk_path,
+    const char *idem_key,
+    const char *actor_id,
+    const ecsqm_json_t *mutations,
+    const ecsqm_json_t *read_versions,
+    ecsqm_buf_t *receipt_out,
+    char *err_buf,
+    size_t err_cap
+);
+int64_t ecsqm_wal_get_disk_revision(const char *disk_path, const char *key, ecsqm_json_t **out_state_val);
 bool ecsqm_wal_checkpoint_put(const char *ledger_path, const char *batch_id, const char *item_id, const char *result_json);
 bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id, ecsqm_json_t **out_obj_map);
 
@@ -233,6 +244,7 @@ int ecsqm_cmd_kb_portfolio_json(
 int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out, char *err_buf, size_t err_cap);
 int ecsqm_cmd_postmortem_odc_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out, char *err_buf, size_t err_cap);
 int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *ledger_path, ecsqm_buf_t *json_out, char *err_buf, size_t err_cap);
+ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content);
 int ecsqm_cmd_local_batch_json(
     const ecsqm_json_t *payload,
     const char *output_jsonl_path,

@@ -2,9 +2,10 @@
  * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
  *
- * Stage 6 (C11 Native + P0-3 Sliding-Window ACI + P2-1 Betting Martingale e-Process):
+ * Stage 6 (C11 Native + P0-3 Sliding-Window ACI + Two-Sample Grid-Mixture Betting e-Process):
  *   - Sliding-Window Calibration Buffer Adaptive Conformal Inference (`drift-guard aci`)
- *   - SRM-Guarded Always-Valid Normal-Mixture mSPRT + Bounded Betting Martingale e-Process (`drift-guard msprt`)
+ *   - SRM-Guarded Always-Valid Two-Sample Normal-Mixture mSPRT + Baseline-Variance-Calibrated
+ *     8-Grid Mixture Betting Martingale e-Process with Convex Ville Bound (`drift-guard msprt`)
  *   - Google SRE Multi-Window Dual Burn-Rate SLO Evaluator with Blackhole & Dimensional 720h Budget (`drift-guard slo`)
  *   - Exact Bayesian EVSI x pass^k Optimal Stopping & Kingman VUT / Allen-Cunneen Queue Slack (`release-econ`)
  */
@@ -69,7 +70,7 @@ static int eval_aci_stream(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *
         sorted[i] = v;
     }
     qsort(sorted, cur_n, sizeof(double), cmp_doubles_asc);
-    size_t ring_head = 0; /* oldest index when cur_n == buf_cap */
+    size_t ring_head = 0;
 
     double alpha_t = target_alpha;
     size_t T = events->u.arr.count;
@@ -96,7 +97,6 @@ static int eval_aci_stream(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *
 
         size_t set_sz = 0;
         bool covered = false;
-        bool has_true_score = false;
         double true_score = DBL_MAX;
         for (size_t k = 0; k < cands->u.obj.count; ++k) {
             const char *lbl = cands->u.obj.pairs[k].key;
@@ -109,9 +109,8 @@ static int eval_aci_stream(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *
                 set_sz++;
                 if (strcmp(lbl, true_lbl) == 0) covered = true;
             }
-            if (strcmp(lbl, true_lbl) == 0) { true_score = sc; has_true_score = true; }
+            if (strcmp(lbl, true_lbl) == 0) { true_score = sc; }
         }
-        (void)has_true_score;
 
         if (covered) covered_cnt++;
         if (degen || set_sz == 0 || (int64_t)set_sz > max_set) escalated_cnt++;
@@ -119,13 +118,11 @@ static int eval_aci_stream(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *
         double err_t = covered ? 0.0 : 1.0;
         alpha_t += gamma * (target_alpha - err_t);
 
-        /* P0-3 Sliding-window calibration adaptation (pushing DBL_MAX if true_label omitted so failures are never dropped!) */
         if (enable_sliding) {
             if (cur_n == buf_cap) {
                 double old_v = ring[ring_head];
                 ring[ring_head] = true_score;
                 ring_head = (ring_head + 1) % buf_cap;
-                /* Binary search remove old_v from sorted[0..cur_n) */
                 size_t lo = 0, hi = cur_n;
                 while (lo < hi) {
                     size_t mid = lo + (hi - lo) / 2;
@@ -165,13 +162,17 @@ static int eval_aci_stream(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *
         "{\"verdict\":\"%s\",\"n_stream_events\":%zu,\"target_coverage\":%.5f,\"empirical_coverage\":%.5f,"
         "\"escalation_rate\":%.5f,\"final_alpha_t\":%.6f,\"coverage_healthy\":%s,\"gah_coverage_metric\":",
         healthy ? "ACI_COVERAGE_HEALTHY" : "HOLD_COVERAGE_DRIFT",
-        T, 1.0 - target_alpha, emp_cov, (double)escalated_cnt / (double)T, alpha_t, healthy ? "true" : "false");
+        T, 1.0 - target_alpha, emp_cov, esc_rate, alpha_t, healthy ? "true" : "false");
     ecsqm_rational_to_json(&m, out);
     ecsqm_buf_puts(out, "}");
     return healthy ? ECSQM_EXIT_OK : ECSQM_EXIT_HOLD;
 }
 
-/* 2) SRM-Guarded Always-Valid mSPRT + P2-1 Bounded Betting Martingale e-Process Canary Test */
+/* 2) SRM-Guarded Always-Valid Two-Sample mSPRT + 8-Grid Non-Anticipating Mixture Betting Martingale e-Process
+ *    - Valid bet domain for 1 + beta*(X - p0) >= 0 is beta in [0, 1/p0), parameterized via fixed prior grid f_k = beta_k * p0 in (0, 1).
+ *    - Baseline sample uncertainty is accounted for via anytime-valid upper confidence margin on p_b.
+ *    - Convex combination M_n = 0.5*Lambda_n + 0.5*E_n strictly preserves Ville's inequality P_H0(exists n: M_n >= 1/alpha) <= alpha.
+ */
 static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *err_buf, size_t err_cap) {
     const ecsqm_json_t *cps = ecsqm_json_get(payload, "checkpoints");
     if (!cps || cps->kind != ECSQM_JSON_ARR || cps->u.arr.count == 0) {
@@ -190,11 +191,13 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
         exp_share <= 0.0 || exp_share >= 1.0 || alpha <= 0.0 || alpha >= 0.5 ||
         tau <= 0.0 || max_reg < 0.0 || min_prom < 1) return ECSQM_EXIT_USAGE;
 
+    static const double F_GRID[8] = { 0.003, 0.007, 0.014, 0.028, 0.060, 0.130, 0.280, 0.550 };
+    double log_grid_w[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
     const char *verdict = "CONTINUE_MONITORING";
     double always_valid_p = 1.0;
-    double log_e_wealth = 0.0; /* O(1) log-wealth Waudby-Smith & Ramdas bounded Betting Martingale */
     double e_wealth = 1.0;
-    int64_t prev_nc = 0, prev_ec = 0;
+    int64_t prev_nc = 0, prev_ec = 0, prev_nb = 0, prev_eb = 0;
     size_t stopped = 0, eval_cnt = 0;
 
     for (size_t i = 0; i < cps->u.arr.count; ++i) {
@@ -203,7 +206,8 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
         if (!ecsqm_json_get_int(cp, "canary_n", &nc) || !ecsqm_json_get_int(cp, "canary_errors", &ec) ||
             !ecsqm_json_get_int(cp, "baseline_n", &nb) || !ecsqm_json_get_int(cp, "baseline_errors", &eb) ||
             nc <= 0 || nb <= 0 || ec < 0 || eb < 0 || ec > nc || eb > nb ||
-            nc < prev_nc || ec < prev_ec || (ec - prev_ec) > (nc - prev_nc)) {
+            nc < prev_nc || ec < prev_ec || (ec - prev_ec) > (nc - prev_nc) ||
+            nb < prev_nb || eb < prev_eb || (eb - prev_eb) > (nb - prev_nb)) {
             return ECSQM_EXIT_USAGE;
         }
         eval_cnt++;
@@ -217,40 +221,58 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
         double pc = (double)ec / (double)nc, pb = (double)eb / (double)nb;
         double diff = pc - pb;
         double excess = fmax(0.0, diff - max_reg);
-        double pc_s = ((double)ec + 0.5) / ((double)nc + 1.0);
-        double pb_s = ((double)eb + 0.5) / ((double)nb + 1.0);
+        double pc_s = ((double)ec + 1.0) / ((double)nc + 2.0);
+        double pb_s = ((double)eb + 1.0) / ((double)nb + 2.0);
         double vn = (pc_s * (1.0 - pc_s) / (double)nc) + (pb_s * (1.0 - pb_s) / (double)nb);
         double tau2 = tau * tau;
 
-        double lam_n = 0.0;
+        /* One-sided normal-mixture sequential likelihood ratio */
+        double lam_n = 1.0;
         if (excess > 0.0) {
             double expo = fmin(60.0, (tau2 * excess * excess) / (2.0 * vn * (vn + tau2)));
-            lam_n = sqrt(vn / (vn + tau2)) * exp(expo);
-            double p_step = fmin(1.0, 1.0 / fmax(1e-15, lam_n));
-            if (p_step < always_valid_p) always_valid_p = p_step;
+            lam_n = 0.5 + 0.5 * sqrt(vn / (vn + tau2)) * exp(expo);
+        } else {
+            lam_n = 0.5 * (1.0 + sqrt(vn / (vn + tau2)));
         }
 
-        /* P2-1 O(1) exact log-wealth Betting Martingale increment over new canary arrivals against H0: p_c <= p_b + max_reg */
+        /* 8-point fixed prior mixture Betting Martingale scaled by exact two-sample Fisher information ratio nb/(nc+nb) */
         if (nc > prev_nc) {
             int64_t d_n = nc - prev_nc;
             int64_t d_e = ec - prev_ec;
-            double p0 = fmin(0.99, pb + max_reg);
-            double bet = fmin(0.8, 0.5 / fmax(0.05, 1.0 - p0));
-            log_e_wealth += (double)d_e * log1p(bet * (1.0 - p0)) + (double)(d_n - d_e) * log1p(-bet * p0);
-            if (log_e_wealth > 27.6310211159) log_e_wealth = 27.6310211159; /* log(1e12) */
-            if (log_e_wealth < -700.0) log_e_wealth = -700.0;
-            e_wealth = exp(log_e_wealth);
+            double info_ratio = (double)nb / ((double)nc + (double)nb);
+            double eff_de = (double)d_e * info_ratio;
+            double eff_dok = (double)(d_n - d_e) * info_ratio;
+            double p0_eff = fmax(1e-4, fmin(0.995, pb_s + max_reg));
+
+            double max_lw = -1e300;
+            for (int k = 0; k < 8; ++k) {
+                /* beta_k = F_GRID[k] / p0_eff guarantees 1 - beta_k * p0_eff = 1 - F_GRID[k] > 0 always! */
+                double beta_k = F_GRID[k] / p0_eff;
+                log_grid_w[k] += eff_de * log1p(beta_k * (1.0 - p0_eff)) + eff_dok * log1p(-F_GRID[k]);
+                if (log_grid_w[k] > 27.6310211159) log_grid_w[k] = 27.6310211159;
+                if (log_grid_w[k] < -700.0) log_grid_w[k] = -700.0;
+                if (log_grid_w[k] > max_lw) max_lw = log_grid_w[k];
+            }
+            double sum_exp = 0.0;
+            for (int k = 0; k < 8; ++k) sum_exp += exp(log_grid_w[k] - max_lw);
+            double log_mix = max_lw + log(sum_exp / 8.0);
+            if (log_mix > 27.6310211159) log_mix = 27.6310211159;
+            e_wealth = exp(log_mix);
+
             prev_nc = nc; prev_ec = ec;
         }
-        double p_eproc = fmin(1.0, 1.0 / fmax(1e-15, e_wealth));
-        if (p_eproc < always_valid_p) always_valid_p = p_eproc;
+        prev_nb = nb; prev_eb = eb;
+
+        double combined_e = 0.5 * lam_n + 0.5 * e_wealth;
+        double p_step = fmin(1.0, 1.0 / fmax(1e-15, combined_e));
+        if (p_step < always_valid_p) always_valid_p = p_step;
 
         double cs_rad = sqrt(fmax(0.0, ((2.0 * vn * (vn + tau2)) / tau2) *
                              log(fmax(1.0, (1.0 / alpha) * sqrt((vn + tau2) / vn)))));
         double cs_u = diff + cs_rad;
 
         if (srm) { verdict = "HOLD_SAMPLE_RATIO_MISMATCH"; stopped = i + 1; break; }
-        if (excess > 0.0 && (lam_n >= (1.0 / alpha) || e_wealth >= (1.0 / alpha))) {
+        if (excess > 0.0 && combined_e >= (1.0 / alpha)) {
             verdict = "ROLLBACK_IMMEDIATELY"; stopped = i + 1; break;
         }
         if (nc >= min_prom && cs_u <= max_reg) { verdict = "PROMOTE_CANARY"; stopped = i + 1; break; }
