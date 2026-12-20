@@ -397,7 +397,9 @@ bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_
         bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
         if (!ok) {
             fflush(fp);
-            (void)ftruncate(fileno(fp), orig_sz);
+            if (ftruncate(fileno(fp), orig_sz) != 0) {
+                ok = false;
+            }
         }
         if (fclose(fp) != 0) ok = false;
         if (ok && fsync_disk) fsync_parent_dir_posix(path);
