@@ -1183,10 +1183,11 @@ static bool eval_dataset_contamination(const ecsqm_json_t *payload, ecsqm_buf_t 
             if (!normalize_ws_lower(pool->u.arr.items[i], &nb)) {
                 ecsqm_buf_free(&nb); hs64_free(&ngram_hs); hs64_free(&short_subseq_hs); return false;
             }
-            for (int c = 0; c < 3; ++c) if (nb.data && strstr(nb.data, CANARIES[c])) canary_hits++;
+            const char *ns = (nb.data && nb.len > 0) ? nb.data : "";
+            for (int c = 0; c < 3; ++c) if (*ns && strstr(ns, CANARIES[c])) canary_hits++;
             uint64_t *tok_buf = NULL;
             size_t nt = 0;
-            if (!tokenize_to_u64_alloc(nb.data ? nb.data : "", &tok_buf, &nt)) {
+            if (!tokenize_to_u64_alloc(ns, &tok_buf, &nt)) {
                 ecsqm_buf_free(&nb); hs64_free(&ngram_hs); hs64_free(&short_subseq_hs);
                 return false;
             }

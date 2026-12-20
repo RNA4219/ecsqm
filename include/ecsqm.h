@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define ECSQM_VERSION "0.3.3-c11"
+#define ECSQM_VERSION "0.3.4-c11"
 #define ECSQM_SCHEMA_VERSION "ecsqm.report.v1"
 
 #define ECSQM_EXIT_OK    0

@@ -695,10 +695,10 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
         return false;
     }
 
-    const char *p = raw;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+    const char *p = raw, *end = raw + flen;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t l = nl ? (size_t)(nl - p) : (size_t)(end - p);
         if (l > 0 && p[l - 1] == '\r') l--;
         bool non_ws = false;
         for (size_t k = 0; k < l; ++k) if (!isspace((unsigned char)p[k])) { non_ws = true; break; }
