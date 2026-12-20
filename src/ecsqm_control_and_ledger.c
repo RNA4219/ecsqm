@@ -8,6 +8,7 @@
  *   3. Control/Data Plane Taint Isolation, Collision-Free JSON-Tuple HMAC-SHA256 `ApprovalBinding` (v1/v2), & STPA Gate
  */
 #ifndef _WIN32
+#define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
@@ -31,6 +32,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -138,22 +140,16 @@ static bool path_exists_on_disk(const char *path) {
 #endif
 }
 
-/* Cross-process exclusive advisory lock file for atomic load + CAS + append */
-typedef struct {
-#ifdef _WIN32
-    HANDLE h;
-#else
-    int fd;
-#endif
-    char *lock_path;
-} wal_file_lock_t;
+/* Cross-process AND cross-thread per-open-file-description exclusive advisory lock */
+typedef ecsqm_file_lock_t wal_file_lock_t;
 
-static bool wal_lock_acquire(wal_file_lock_t *lk, const char *disk_path) {
+bool ecsqm_file_lock_acquire(ecsqm_file_lock_t *lk, const char *disk_path) {
+    if (!lk) return false;
     memset(lk, 0, sizeof(*lk));
-#ifndef _WIN32
-    lk->fd = -1;
+#ifdef _WIN32
+    lk->os_handle = (intptr_t)INVALID_HANDLE_VALUE;
 #else
-    lk->h = INVALID_HANDLE_VALUE;
+    lk->os_handle = -1;
 #endif
     if (!disk_path || !*disk_path || strcmp(disk_path, ":memory:") == 0) return true;
 
@@ -182,7 +178,7 @@ static bool wal_lock_acquire(wal_file_lock_t *lk, const char *disk_path) {
         lk->lock_path = NULL;
         return false;
     }
-    lk->h = h;
+    lk->os_handle = (intptr_t)h;
     return true;
 #else
     int flags = O_RDWR | O_CREAT;
@@ -198,47 +194,47 @@ static bool wal_lock_acquire(wal_file_lock_t *lk, const char *disk_path) {
         lk->lock_path = NULL;
         return false;
     }
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 0;
-    fl.l_len = 0;
-    while (fcntl(fd, F_SETLKW, &fl) < 0) {
+    while (flock(fd, LOCK_EX) < 0) {
         if (errno == EINTR) continue;
         close(fd);
         free(lk->lock_path);
         lk->lock_path = NULL;
         return false;
     }
-    lk->fd = fd;
+    lk->os_handle = (intptr_t)fd;
     return true;
 #endif
 }
 
-static void wal_lock_release(wal_file_lock_t *lk) {
+void ecsqm_file_lock_release(ecsqm_file_lock_t *lk) {
     if (!lk) return;
 #ifdef _WIN32
-    if (lk->h != INVALID_HANDLE_VALUE && lk->h != NULL) {
+    HANDLE h = (HANDLE)lk->os_handle;
+    if (h != INVALID_HANDLE_VALUE && h != NULL) {
         OVERLAPPED ov;
         memset(&ov, 0, sizeof(ov));
-        UnlockFileEx(lk->h, 0, 1, 0, &ov);
-        CloseHandle(lk->h);
-        lk->h = INVALID_HANDLE_VALUE;
+        UnlockFileEx(h, 0, 1, 0, &ov);
+        CloseHandle(h);
+        lk->os_handle = (intptr_t)INVALID_HANDLE_VALUE;
     }
 #else
-    if (lk->fd >= 0) {
-        struct flock fl;
-        memset(&fl, 0, sizeof(fl));
-        fl.l_type = F_UNLCK;
-        fl.l_whence = SEEK_SET;
-        (void)fcntl(lk->fd, F_SETLK, &fl);
-        close(lk->fd);
-        lk->fd = -1;
+    int fd = (int)lk->os_handle;
+    if (fd >= 0) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        lk->os_handle = -1;
     }
 #endif
     free(lk->lock_path);
     lk->lock_path = NULL;
+}
+
+static bool wal_lock_acquire(wal_file_lock_t *lk, const char *disk_path) {
+    return ecsqm_file_lock_acquire(lk, disk_path);
+}
+
+static void wal_lock_release(wal_file_lock_t *lk) {
+    ecsqm_file_lock_release(lk);
 }
 
 static bool wal_load_from_disk(wal_mem_t *m, const char *path) {
@@ -543,6 +539,63 @@ int ecsqm_wal_commit_disk_json(
     return rc;
 }
 
+int ecsqm_wal_try_replay_disk(
+    const char *disk_path,
+    const char *idem_key,
+    const char *actor_id,
+    const ecsqm_json_t *mutations,
+    const ecsqm_json_t *read_versions,
+    ecsqm_buf_t *receipt_out
+) {
+    if (!disk_path || !*disk_path || strcmp(disk_path, ":memory:") == 0 ||
+        !idem_key || !*idem_key || !actor_id || !*actor_id || !mutations || !read_versions) {
+        return -1;
+    }
+    wal_file_lock_t lk;
+    if (!wal_lock_acquire(&lk, disk_path)) return 3;
+    wal_mem_t mem;
+    if (!wal_load_from_disk(&mem, disk_path)) {
+        wal_lock_release(&lk);
+        return 3;
+    }
+
+    int rc = -1;
+    for (size_t i = 0; i < mem.rcpt_cnt; ++i) {
+        if (mem.rcpts[i].idem_key && strcmp(mem.rcpts[i].idem_key, idem_key) == 0) {
+            ecsqm_buf_t preimage;
+            ecsqm_buf_init(&preimage);
+            bool pok = ecsqm_buf_puts(&preimage, "{\"actor\":") &&
+                       ecsqm_buf_append_json_str(&preimage, actor_id) &&
+                       ecsqm_buf_puts(&preimage, ",\"mutations\":") &&
+                       ecsqm_json_dump_canonical(mutations, &preimage, false) &&
+                       ecsqm_buf_puts(&preimage, ",\"read_versions\":") &&
+                       ecsqm_json_dump_canonical(read_versions, &preimage, true) &&
+                       ecsqm_buf_puts(&preimage, "}");
+            if (!pok || !preimage.data) {
+                ecsqm_buf_free(&preimage);
+                rc = 3;
+                break;
+            }
+            char psha[65];
+            ecsqm_sha256_hex(preimage.data, preimage.len, psha);
+            ecsqm_buf_free(&preimage);
+
+            if (strcmp(mem.rcpts[i].payload_sha256, psha) != 0) {
+                rc = 2;
+            } else if (receipt_out && (!mem.rcpts[i].receipt_json ||
+                       !ecsqm_buf_printf(receipt_out, "{\"replayed_idempotent\":true,\"cached_receipt\":%s}", mem.rcpts[i].receipt_json))) {
+                rc = 3;
+            } else {
+                rc = 0;
+            }
+            break;
+        }
+    }
+    wal_mem_free(&mem);
+    wal_lock_release(&lk);
+    return rc;
+}
+
 int64_t ecsqm_wal_get_disk_revision(const char *disk_path, const char *key, ecsqm_json_t **out_state_val) {
     if (out_state_val) *out_state_val = NULL;
     if (!key || !*key) return 0;
@@ -559,6 +612,13 @@ int64_t ecsqm_wal_get_disk_revision(const char *disk_path, const char *key, ecsq
         if (vj) {
             char perr[128];
             *out_state_val = ecsqm_json_parse(vj, strlen(vj), false, perr, sizeof(perr));
+        }
+        if (!vj || !*out_state_val) {
+            ecsqm_json_free(*out_state_val);
+            *out_state_val = NULL;
+            wal_mem_free(&mem);
+            wal_lock_release(&lk);
+            return -1;
         }
     }
     wal_mem_free(&mem);
@@ -611,7 +671,18 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
     char err[128];
     ecsqm_json_t *map_obj = ecsqm_json_parse("{}", 2, false, err, sizeof(err));
     if (!map_obj) return false;
-    if (!ledger_path || !*ledger_path || strcmp(ledger_path, ":memory:") == 0 || !path_exists_on_disk(ledger_path)) {
+    if (!ledger_path || !*ledger_path || strcmp(ledger_path, ":memory:") == 0) {
+        *out_obj_map = map_obj;
+        return true;
+    }
+
+    wal_file_lock_t lk;
+    if (!wal_lock_acquire(&lk, ledger_path)) {
+        ecsqm_json_free(map_obj);
+        return false;
+    }
+    if (!path_exists_on_disk(ledger_path)) {
+        wal_lock_release(&lk);
         *out_obj_map = map_obj;
         return true;
     }
@@ -619,6 +690,7 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
     size_t flen = 0;
     char *raw = ecsqm_read_file_utf8(ledger_path, &flen);
     if (!raw) {
+        wal_lock_release(&lk);
         ecsqm_json_free(map_obj);
         return false;
     }
@@ -635,6 +707,7 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
             if (!row || row->kind != ECSQM_JSON_OBJ) {
                 ecsqm_json_free(row);
                 free(raw);
+                wal_lock_release(&lk);
                 ecsqm_json_free(map_obj);
                 return false;
             }
@@ -650,16 +723,19 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
                     ecsqm_json_t *cloned = dok ? ecsqm_json_parse(tmp.data, tmp.len, false, err, sizeof(err)) : NULL;
                     ecsqm_buf_free(&tmp);
                     if (!cloned) {
-                        ecsqm_json_free(row); free(raw); ecsqm_json_free(map_obj); return false;
+                        ecsqm_json_free(row); free(raw); wal_lock_release(&lk); ecsqm_json_free(map_obj); return false;
                     }
                     if (map_obj->u.obj.count == map_obj->u.obj.cap) {
+                        if (map_obj->u.obj.cap > SIZE_MAX / (2 * sizeof(ecsqm_json_kv_t))) {
+                            ecsqm_json_free(cloned); ecsqm_json_free(row); free(raw); wal_lock_release(&lk); ecsqm_json_free(map_obj); return false;
+                        }
                         size_t nc = map_obj->u.obj.cap ? map_obj->u.obj.cap * 2 : 16;
                         ecsqm_json_kv_t *np = (ecsqm_json_kv_t *)realloc(map_obj->u.obj.pairs, nc * sizeof(ecsqm_json_kv_t));
                         if (np) { map_obj->u.obj.pairs = np; map_obj->u.obj.cap = nc; }
                     }
                     char *kcopy = (map_obj->u.obj.count < map_obj->u.obj.cap) ? c11_strdup(iid) : NULL;
                     if (!kcopy) {
-                        ecsqm_json_free(cloned); ecsqm_json_free(row); free(raw); ecsqm_json_free(map_obj); return false;
+                        ecsqm_json_free(cloned); ecsqm_json_free(row); free(raw); wal_lock_release(&lk); ecsqm_json_free(map_obj); return false;
                     }
                     map_obj->u.obj.pairs[map_obj->u.obj.count].key = kcopy;
                     map_obj->u.obj.pairs[map_obj->u.obj.count].val = cloned;
@@ -672,6 +748,7 @@ bool ecsqm_wal_checkpoint_load_map(const char *ledger_path, const char *batch_id
         p = nl + 1;
     }
     free(raw);
+    wal_lock_release(&lk);
     *out_obj_map = map_obj;
     return true;
 }
@@ -1010,7 +1087,10 @@ static bool eval_context_admission(const ecsqm_json_t *ca, ecsqm_buf_t *out, boo
 
     bool framing_clean = true;
     for (const char *p = rendered.data + sys_end_offset; *p; ++p) {
-        if (*p == '[' && (ascii_ci_prefix(p, "[system", 7) || ascii_ci_prefix(p, "[pinned", 7) || ascii_ci_prefix(p, "[developer", 10))) {
+        if (*p == '[' &&
+            ((ascii_ci_prefix(p, "[system", 7) && !isalnum((unsigned char)p[7])) ||
+             (ascii_ci_prefix(p, "[pinned", 7) && !isalnum((unsigned char)p[7])) ||
+             (ascii_ci_prefix(p, "[developer", 10) && !isalnum((unsigned char)p[10])))) {
             framing_clean = false;
             break;
         }
@@ -1054,6 +1134,30 @@ static bool eval_context_admission(const ecsqm_json_t *ca, ecsqm_buf_t *out, boo
 }
 
 /* ---------------- 3. Control/Data Plane Taint + HMAC ApprovalBinding + STPA 4-Guideword Gate ---------------- */
+
+static bool stpa_is_blank(const char *s) {
+    if (!s) return true;
+    for (const char *p = s; *p; ++p) {
+        if (!isspace((unsigned char)*p)) return false;
+    }
+    return true;
+}
+
+static bool stpa_ci_eq_trimmed(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && isspace((unsigned char)*a)) a++;
+    while (*b && isspace((unsigned char)*b)) b++;
+    const char *ae = a + strlen(a);
+    const char *be = b + strlen(b);
+    while (ae > a && isspace((unsigned char)ae[-1])) ae--;
+    while (be > b && isspace((unsigned char)be[-1])) be--;
+    size_t al = (size_t)(ae - a), bl = (size_t)(be - b);
+    if (al != bl) return false;
+    for (size_t i = 0; i < al; ++i) {
+        if (ascii_lc_u8((unsigned char)a[i]) != ascii_lc_u8((unsigned char)b[i])) return false;
+    }
+    return true;
+}
 
 static bool compute_json_sha256(const ecsqm_json_t *v, char out65[65]) {
     if (!v) {
@@ -1128,8 +1232,11 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
     bool approval_valid = false;
     char mismatch_reason[256] = "";
     if (ab) {
+        bool untrusted_taint = (strcmp(taint, "untrusted_external_data") == 0);
         const char *env_skey = getenv("ECSQM_HMAC_SIGNING_KEY");
-        const char *skey = (env_skey && *env_skey) ? env_skey : ecsqm_json_get_str(sa, "signing_key", "");
+        const char *skey = (env_skey && *env_skey)
+                         ? env_skey
+                         : (untrusted_taint ? "" : ecsqm_json_get_str(sa, "signing_key", ""));
         size_t non_ws_key = 0;
         for (const char *p = skey; *p; ++p) if (!isspace((unsigned char)*p)) non_ws_key++;
 
@@ -1151,10 +1258,14 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
         int64_t now_ep = (sys_t != (time_t)-1) ? (int64_t)sys_t : -1;
         if (ecsqm_json_get(sa, "now_epoch") && !ecsqm_json_get_int(sa, "now_epoch", &now_ep)) ts_ok = false;
 
-        if (non_ws_key < 16) {
+        if (untrusted_taint && !(env_skey && *env_skey)) {
+            snprintf(mismatch_reason, sizeof(mismatch_reason), "untrusted_taint_requires_env_hmac_key");
+        } else if (non_ws_key < 16) {
             snprintf(mismatch_reason, sizeof(mismatch_reason), "missing_or_weak_signing_key_min16");
         } else if (!*ap_id || !ts_ok || now_ep < 1) {
             snprintf(mismatch_reason, sizeof(mismatch_reason), "malformed_approval_id_or_timestamps");
+        } else if (untrusted_taint && strcmp(bver, "ecsqm.approval.v2") != 0) {
+            snprintf(mismatch_reason, sizeof(mismatch_reason), "untrusted_taint_requires_binding_v2");
         } else if (strcmp(bver, "ecsqm.approval.v1") != 0 && strcmp(bver, "ecsqm.approval.v2") != 0) {
             snprintf(mismatch_reason, sizeof(mismatch_reason), "unsupported_binding_version");
         } else {
@@ -1198,7 +1309,7 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
 
             if (!hok || strlen(ap_sig) != 64 || !ecsqm_timingsafe_eq(ap_sig, expected_sig, 64)) {
                 snprintf(mismatch_reason, sizeof(mismatch_reason), "hmac_signature_invalid");
-            } else if (!*ap_who || strcmp(ap_who, actor) == 0) {
+            } else if (stpa_is_blank(ap_who) || stpa_ci_eq_trimmed(ap_who, actor)) {
                 snprintf(mismatch_reason, sizeof(mismatch_reason), "self_or_empty_approval_forbidden");
             } else if (strcmp(ap_ten, tenant) != 0 || strcmp(ap_act, action) != 0 || strcmp(ap_pol, pol_ver) != 0 ||
                        (*ap_actor && strcmp(ap_actor, actor) != 0) ||
@@ -1277,6 +1388,17 @@ static bool eval_stpa_gate(const ecsqm_json_t *sa, ecsqm_buf_t *out, bool *allow
                 if (!rk || !*rk || !ecsqm_json_get_int(rvers, rk, &read_r) || read_r < 0) { g3_fail = true; break; }
                 if (!ecsqm_json_get(avers, rk) || !ecsqm_json_get_int(avers, rk, &actual_r) || actual_r < 0) { g3_fail = true; break; }
                 if (read_r != actual_r) { g3_fail = true; break; }
+            }
+            if (!g3_fail && is_priv) {
+                for (size_t i = 0; i < avers->u.obj.count; ++i) {
+                    const char *ak = avers->u.obj.pairs[i].key;
+                    int64_t read_r = -1, actual_r = -1;
+                    if (!ak || !*ak || !ecsqm_json_get_int(avers, ak, &actual_r) || actual_r < 0 ||
+                        !ecsqm_json_get(rvers, ak) || !ecsqm_json_get_int(rvers, ak, &read_r) || read_r != actual_r) {
+                        g3_fail = true;
+                        break;
+                    }
+                }
             }
         }
     } else if (avers && avers->kind == ECSQM_JSON_OBJ && avers->u.obj.count > 0 && is_priv) {

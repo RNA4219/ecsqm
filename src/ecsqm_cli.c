@@ -664,21 +664,64 @@ int ecsqm_cmd_local_batch_json(
         }
     }
 
-    bool out_existed = false;
-    if (output_jsonl_path && *output_jsonl_path) {
-        FILE *fp = fopen(output_jsonl_path, "rb");
-        if (fp) { out_existed = true; fclose(fp); }
-    }
-
     ecsqm_json_t *done_map = NULL;
     if (!ecsqm_wal_checkpoint_load_map(ledger_path, batch_id, &done_map)) {
         if (err_buf) snprintf(err_buf, err_cap, "Failed to load WAL checkpoint ledger '%s'", ledger_path ? ledger_path : "");
         return ECSQM_EXIT_FAIL;
     }
 
-    size_t resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0, swap_flips = 0;
+    /* Track which (batch_id, item_id) records are already flushed to output_jsonl_path so crash-resume
+     * backfills any WAL-committed items missing from output_jsonl_path without duplicating existing lines!
+     */
+    bool *already_in_out = (bool *)calloc(tot, sizeof(bool));
     double *lats = (double *)calloc(tot * 2 + 1, sizeof(double));
-    if (!lats) { ecsqm_json_free(done_map); return ECSQM_EXIT_FAIL; }
+    if (!already_in_out || !lats) {
+        free(already_in_out); free(lats); ecsqm_json_free(done_map);
+        return ECSQM_EXIT_FAIL;
+    }
+    if (output_jsonl_path && *output_jsonl_path) {
+        ecsqm_file_lock_t olk;
+        if (!ecsqm_file_lock_acquire(&olk, output_jsonl_path)) {
+            free(already_in_out); free(lats); ecsqm_json_free(done_map);
+            if (err_buf) snprintf(err_buf, err_cap, "Failed locking output JSONL '%s'", output_jsonl_path);
+            return ECSQM_EXIT_FAIL;
+        }
+        size_t ex_len = 0;
+        char *ex_raw = ecsqm_read_file_raw(output_jsonl_path, &ex_len);
+        ecsqm_file_lock_release(&olk);
+        if (ex_raw) {
+            const char *p = ex_raw, *end = ex_raw + ex_len;
+            char perr[128];
+            while (p < end) {
+                const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+                size_t l = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (l > 0 && p[l - 1] == '\r') l--;
+                if (l > 0) {
+                    ecsqm_json_t *lo = ecsqm_json_parse(p, l, false, perr, sizeof(perr));
+                    if (lo && lo->kind == ECSQM_JSON_OBJ) {
+                        const char *lb = ecsqm_json_get_str(lo, "batch_id", "");
+                        const char *li = ecsqm_json_get_str(lo, "item_id", "");
+                        if (strcmp(lb, batch_id) == 0 && *li) {
+                            for (size_t k = 0; k < tot; ++k) {
+                                char def_k[32];
+                                snprintf(def_k, sizeof(def_k), "item-%04zu", k + 1);
+                                if (strcmp(li, ecsqm_json_get_str(items->u.arr.items[k], "item_id", def_k)) == 0) {
+                                    already_in_out[k] = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ecsqm_json_free(lo);
+                }
+                if (!nl) break;
+                p = nl + 1;
+            }
+            free(ex_raw);
+        }
+    }
+
+    size_t resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0, swap_flips = 0;
 
     for (size_t i = 0; i < tot; ++i) {
         const ecsqm_json_t *it = items->u.arr.items[i];
@@ -696,14 +739,17 @@ int ecsqm_cmd_local_batch_json(
                 int64_t pp = 0;
                 if (ecsqm_json_get_int(cached, "primary_pass", &pp) && pp == 1) qa_pass++;
             }
-            if (output_jsonl_path && *output_jsonl_path && !out_existed) {
+            if (output_jsonl_path && *output_jsonl_path && !already_in_out[i]) {
                 ecsqm_buf_t cbuf;
                 ecsqm_buf_init(&cbuf);
-                bool cok = ecsqm_json_dump_canonical(cached, &cbuf, false) && ecsqm_buf_puts(&cbuf, "\n") &&
-                           ecsqm_write_file_atomic_or_append(output_jsonl_path, cbuf.data, cbuf.len, true, false);
+                ecsqm_file_lock_t olk;
+                bool lok = ecsqm_file_lock_acquire(&olk, output_jsonl_path);
+                bool cok = lok && ecsqm_json_dump_canonical(cached, &cbuf, false) && ecsqm_buf_puts(&cbuf, "\n") &&
+                           ecsqm_write_file_atomic_or_append(output_jsonl_path, cbuf.data, cbuf.len, true, true);
+                if (lok) ecsqm_file_lock_release(&olk);
                 ecsqm_buf_free(&cbuf);
                 if (!cok) {
-                    ecsqm_json_free(done_map); free(lats);
+                    ecsqm_json_free(done_map); free(already_in_out); free(lats);
                     if (err_buf) snprintf(err_buf, err_cap, "Failed writing resumed item to '%s'", output_jsonl_path);
                     return ECSQM_EXIT_FAIL;
                 }
@@ -726,27 +772,32 @@ int ecsqm_cmd_local_batch_json(
             ecsqm_buf_t up_ab, up_ba;
             ecsqm_buf_init(&up_ab);
             ecsqm_buf_init(&up_ba);
-            ecsqm_buf_printf(&up_ab,
+            bool p_ok = ecsqm_buf_printf(&up_ab,
                 "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
                 "Respond ONLY with JSON: {\"winner\": \"option_1\" or \"option_2\" or \"tie\", \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
-                scen, rub, cand, cand_b);
-            ecsqm_buf_printf(&up_ba,
+                scen, rub, cand, cand_b) &&
+                ecsqm_buf_printf(&up_ba,
                 "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
                 "Respond ONLY with JSON: {\"winner\": \"option_1\" or \"option_2\" or \"tie\", \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
                 scen, rub, cand_b, cand);
+            if (!p_ok || !up_ab.data || !up_ba.data) {
+                ecsqm_buf_free(&up_ab); ecsqm_buf_free(&up_ba);
+                ecsqm_json_free(done_map); free(already_in_out); free(lats);
+                return ECSQM_EXIT_FAIL;
+            }
 
             double lat_ab = 0.0, lat_ba = 0.0;
             ans = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up_ab.data, &lat_ab);
             ecsqm_buf_free(&up_ab);
             if (!ans) {
-                ecsqm_buf_free(&up_ba); ecsqm_json_free(done_map); free(lats);
+                ecsqm_buf_free(&up_ba); ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Local LLM HTTP call failed on item '%s' at %s", iid, base_url);
                 return ECSQM_EXIT_FAIL;
             }
             ecsqm_json_t *ans_ba = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up_ba.data, &lat_ba);
             ecsqm_buf_free(&up_ba);
             if (!ans_ba) {
-                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Local LLM reverse position-swap call failed on item '%s'", iid);
                 return ECSQM_EXIT_FAIL;
             }
@@ -756,7 +807,7 @@ int ecsqm_cmd_local_batch_json(
             bool has_cbp = ecsqm_json_get_int(ans, "confidence_bp", &cbp) && cbp >= 0 && cbp <= 10000;
             ecsqm_json_free(ans_ba);
             if (w_ab < 0 || w_ba < 0 || !has_cbp) {
-                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Invalid winner or confidence_bp in position_swap response on '%s'", iid);
                 return ECSQM_EXIT_FAIL;
             }
@@ -776,15 +827,18 @@ int ecsqm_cmd_local_batch_json(
         } else {
             ecsqm_buf_t up;
             ecsqm_buf_init(&up);
-            ecsqm_buf_printf(&up,
+            if (!ecsqm_buf_printf(&up,
                 "Scenario:\n%s\n\nRubric:\n%s\n\nCandidate Specification:\n%s\n\n"
                 "Respond ONLY with JSON: {\"primary_pass\": 0 or 1, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
-                scen, rub, cand);
+                scen, rub, cand) || !up.data) {
+                ecsqm_buf_free(&up); ecsqm_json_free(done_map); free(already_in_out); free(lats);
+                return ECSQM_EXIT_FAIL;
+            }
             double lat = 0.0;
             ans = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up.data, &lat);
             ecsqm_buf_free(&up);
             if (!ans) {
-                ecsqm_json_free(done_map); free(lats);
+                ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Local LLM HTTP call failed on item '%s' at %s", iid, base_url);
                 return ECSQM_EXIT_FAIL;
             }
@@ -796,7 +850,7 @@ int ecsqm_cmd_local_batch_json(
             }
             bool has_cbp = ecsqm_json_get_int(ans, "confidence_bp", &cbp) && cbp >= 0 && cbp <= 10000;
             if (!has_pp || !has_cbp) {
-                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "LLM response on item '%s' missing valid primary_pass {0,1} or confidence_bp [0..10000]", iid);
                 return ECSQM_EXIT_FAIL;
             }
@@ -818,13 +872,18 @@ int ecsqm_cmd_local_batch_json(
                    ecsqm_buf_append_json_str(&rec, rat) &&
                    ecsqm_buf_puts(&rec, "}");
         if (!rok || !ecsqm_wal_checkpoint_put(ledger_path, batch_id, iid, rec.data)) {
-            ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+            ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(already_in_out); free(lats);
             if (err_buf) snprintf(err_buf, err_cap, "Failed persisting WAL checkpoint for item '%s'", iid);
             return ECSQM_EXIT_FAIL;
         }
         if (output_jsonl_path && *output_jsonl_path) {
-            if (!ecsqm_buf_puts(&rec, "\n") || !ecsqm_write_file_atomic_or_append(output_jsonl_path, rec.data, rec.len, true, false)) {
-                ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+            ecsqm_file_lock_t olk;
+            bool lok = ecsqm_file_lock_acquire(&olk, output_jsonl_path);
+            bool aok = lok && ecsqm_buf_puts(&rec, "\n") &&
+                       ecsqm_write_file_atomic_or_append(output_jsonl_path, rec.data, rec.len, true, true);
+            if (lok) ecsqm_file_lock_release(&olk);
+            if (!aok) {
+                ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(already_in_out); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Failed appending output JSONL '%s'", output_jsonl_path);
                 return ECSQM_EXIT_FAIL;
             }
@@ -832,6 +891,7 @@ int ecsqm_cmd_local_batch_json(
         ecsqm_buf_free(&rec);
         ecsqm_json_free(ans);
     }
+    free(already_in_out);
     ecsqm_json_free(done_map);
 
     double mean_l = 0.0;

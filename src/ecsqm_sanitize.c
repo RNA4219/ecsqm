@@ -13,6 +13,9 @@
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #endif
 
 #include "ecsqm.h"
@@ -27,7 +30,9 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define ECSQM_MAX_TREE_DEPTH 64
@@ -64,39 +69,25 @@ static int ascii_strcasecmp(const char *a, const char *b) {
     return (int)ascii_lc_u8((unsigned char)*a) - (int)ascii_lc_u8((unsigned char)*b);
 }
 
-static size_t utf8_safe_trunc(const char *s, size_t max_bytes) {
-    if (!s || max_bytes == 0) return 0;
-    size_t slen = strlen(s);
-    if (slen <= max_bytes) return slen;
-    size_t cut = max_bytes;
-    while (cut > 0 && (((unsigned char)s[cut] & 0xC0U) == 0x80U)) cut--;
-    if (cut > 0) {
-        size_t lead = cut - 1;
-        while (lead > 0 && (((unsigned char)s[lead] & 0xC0U) == 0x80U)) lead--;
-        unsigned char b0 = (unsigned char)s[lead];
-        size_t need = 1;
-        if ((b0 & 0xE0U) == 0xC0U) need = 2;
-        else if ((b0 & 0xF0U) == 0xE0U) need = 3;
-        else if ((b0 & 0xF8U) == 0xF0U) need = 4;
-        if (lead + need > cut) cut = lead;
-    }
-    return cut;
-}
-
 /* Strip invisible UTF-8 format chars & fold fullwidth ASCII U+FF01..U+FF5E */
 static size_t normalize_line_nfkc_lite(const char *in, size_t in_len, char *out, size_t out_cap) {
     size_t w = 0;
     for (size_t i = 0; i < in_len && w + 1 < out_cap; ) {
         unsigned char b0 = (unsigned char)in[i];
-        /* 2-byte invisible format characters: U+00AD (C2 AD), U+034F (CD 8F) */
+        /* 2-byte invisible format characters: U+00AD (C2 AD), U+034F (CD 8F), and NBSP U+00A0 (C2 A0) -> ' ' */
         if (i + 1 < in_len) {
             unsigned char b1 = (unsigned char)in[i + 1];
+            if (b0 == 0xC2U && b1 == 0xA0U) {
+                out[w++] = ' ';
+                i += 2;
+                continue;
+            }
             if ((b0 == 0xC2U && b1 == 0xADU) || (b0 == 0xCDU && b1 == 0x8FU)) {
                 i += 2;
                 continue;
             }
         }
-        /* 3-byte invisible format characters & fullwidth ASCII */
+        /* 3-byte invisible format characters, Unicode spaces, & fullwidth ASCII */
         if (i + 2 < in_len) {
             unsigned char b1 = (unsigned char)in[i + 1];
             unsigned char b2 = (unsigned char)in[i + 2];
@@ -104,7 +95,17 @@ static size_t normalize_line_nfkc_lite(const char *in, size_t in_len, char *out,
                 i += 3;
                 continue;
             }
+            if (b0 == 0xE3U && b1 == 0x80U && b2 == 0x80U) { /* U+3000 Ideographic Fullwidth Space */
+                out[w++] = ' ';
+                i += 3;
+                continue;
+            }
             if (b0 == 0xE2U) {
+                if (b1 == 0x80U && b2 >= 0x80U && b2 <= 0x8AU) { /* U+2000..U+200A Unicode spaces */
+                    out[w++] = ' ';
+                    i += 3;
+                    continue;
+                }
                 /* U+200B..U+200F (80 8B..8F), U+202A..U+202E (80 AA..AE), U+2060..U+206F (81 A0..AF) */
                 if ((b1 == 0x80U && ((b2 >= 0x8BU && b2 <= 0x8FU) || (b2 >= 0xAAU && b2 <= 0xAEU))) ||
                     (b1 == 0x81U && b2 >= 0xA0U && b2 <= 0xAFU)) {
@@ -390,6 +391,38 @@ static bool is_ident_char(char c) {
     return isalnum((unsigned char)c) || c == '_' || c == '-';
 }
 
+static void copy_utf8_sanitized_trunc(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || dst_cap == 0) return;
+    if (!src) src = "";
+    size_t slen = strlen(src);
+    size_t i = 0, w = 0;
+    while (i < slen && w + 1 < dst_cap) {
+        unsigned char b0 = (unsigned char)src[i];
+        size_t clen = 1;
+        if (b0 < 0x80U) clen = 1;
+        else if ((b0 & 0xE0U) == 0xC0U) clen = 2;
+        else if ((b0 & 0xF0U) == 0xE0U) clen = 3;
+        else if ((b0 & 0xF8U) == 0xF0U) clen = 4;
+        else clen = 0;
+
+        if (clen > 0 && i + clen <= slen && ecsqm_utf8_validate(src + i, clen, true)) {
+            if (w + clen >= dst_cap) break;
+            memcpy(dst + w, src + i, clen);
+            w += clen;
+            i += clen;
+        } else {
+            if (w + 4 >= dst_cap) break;
+            static const char HEX[] = "0123456789abcdef";
+            dst[w++] = '\\';
+            dst[w++] = 'x';
+            dst[w++] = HEX[(b0 >> 4) & 0x0FU];
+            dst[w++] = HEX[b0 & 0x0FU];
+            i++;
+        }
+    }
+    dst[w] = '\0';
+}
+
 static void record_violation(
     ecsqm_violation_t *out,
     size_t max_n,
@@ -404,15 +437,11 @@ static void record_violation(
     if (!out || !stored_cnt || *stored_cnt >= max_n) return;
     size_t idx = (*stored_cnt)++;
     const char *lbl = src_label ? src_label : "<memory>";
-    size_t lbl_safe = utf8_safe_trunc(lbl, sizeof(out[idx].file) - 1);
-    memcpy(out[idx].file, lbl, lbl_safe);
-    out[idx].file[lbl_safe] = '\0';
+    copy_utf8_sanitized_trunc(out[idx].file, sizeof(out[idx].file), lbl);
 
     out[idx].line = lineno;
     const char *rl = rule ? rule : "unknown";
-    size_t rl_safe = utf8_safe_trunc(rl, sizeof(out[idx].rule) - 1);
-    memcpy(out[idx].rule, rl, rl_safe);
-    out[idx].rule[rl_safe] = '\0';
+    copy_utf8_sanitized_trunc(out[idx].rule, sizeof(out[idx].rule), rl);
 
     /* Never echo raw secret/IP/path bytes into redacted output; emit non-reversible SHA-256 witness */
     char wit65[65];
@@ -661,12 +690,13 @@ static void scan_single_line(
     const char *tag_n = "nf" "r";
     const char *tag_m = "m"  "c";
     for (size_t i = 0; i < len; ) {
-        if (!isalnum((unsigned char)line[i])) {
+        unsigned char b0 = (unsigned char)line[i];
+        if (!isalnum(b0) && b0 < 0x80U) {
             i++;
             continue;
         }
         size_t start = i;
-        while (i < len && is_ident_char(line[i])) i++;
+        while (i < len && (is_ident_char(line[i]) || (unsigned char)line[i] >= 0x80U)) i++;
         size_t tlen = i - start;
         if (tlen < 3) continue;
 
@@ -837,7 +867,7 @@ static void inspect_file_entry(tree_walk_ctx_t *ctx, const char *full_path, cons
     }
     /* Never skip text/config files with embedded NUL or UTF-16 encoding: flag AND scan NUL-compacted content! */
     if (flen > 0 && memchr(raw, '\0', flen) != NULL) {
-        if (has_known_binary_magic((const unsigned char *)raw, flen)) {
+        if (has_known_binary_suffix(fname) && has_known_binary_magic((const unsigned char *)raw, flen)) {
             free(raw);
             return;
         }
@@ -941,8 +971,29 @@ static void walk_tree_recursive(tree_walk_ctx_t *ctx, const char *dir_path, cons
     FindClose(h);
     ecsqm_buf_free(&clean_dir);
 #else
-    DIR *d = opendir(dir_path);
+    int dflags = O_RDONLY;
+#ifdef O_NONBLOCK
+    dflags |= O_NONBLOCK;
+#endif
+#ifdef O_DIRECTORY
+    dflags |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+    dflags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    dflags |= O_CLOEXEC;
+#endif
+    int dfd = open(dir_path, dflags);
+    struct stat dst;
+    if (dfd < 0 || fstat(dfd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (dfd >= 0) close(dfd);
+        ctx->io_errors++;
+        return;
+    }
+    DIR *d = fdopendir(dfd);
     if (!d) {
+        close(dfd);
         ctx->io_errors++;
         return;
     }

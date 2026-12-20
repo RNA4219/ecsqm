@@ -441,13 +441,16 @@ static bool ag_horn_worklist_closure(
     const ag_graph_t *g,
     const bool *base_in,
     const bool *assumed_out,
+    const bool *forced_out,
     int **adj_rules,
     const size_t *adj_cnt,
     bool *derived_out
 ) {
     size_t V = g->node_cnt, J = g->rule_cnt;
     if (V == 0) return true;
-    memcpy(derived_out, base_in, V * sizeof(bool));
+    for (size_t v = 0; v < V; ++v) {
+        derived_out[v] = base_in[v] && !(forced_out && forced_out[v]);
+    }
 
     int *queue = (int *)malloc(V * sizeof(int));
     size_t *rem = (size_t *)malloc((J ? J : 1) * sizeof(size_t));
@@ -474,7 +477,7 @@ static bool ag_horn_worklist_closure(
         rem[r] = g->rules[r].in_cnt;
         if (rem[r] == 0) {
             int c = g->rules[r].consequent;
-            if (!derived_out[c]) {
+            if (!(forced_out && forced_out[c]) && !derived_out[c]) {
                 derived_out[c] = true;
                 queue[qt++] = c;
             }
@@ -489,7 +492,7 @@ static bool ag_horn_worklist_closure(
             rem[r]--;
             if (rem[r] == 0) {
                 int c = g->rules[r].consequent;
-                if (!derived_out[c]) {
+                if (!(forced_out && forced_out[c]) && !derived_out[c]) {
                     derived_out[c] = true;
                     queue[qt++] = c;
                 }
@@ -635,68 +638,71 @@ static bool ag_evaluate_wfs(const ag_graph_t *g, ag_eval_t *ev) {
     }
     free(cur_pos);
 
-    bool *opt_out = (bool *)malloc(V * sizeof(bool));
-    bool *poss_in = (bool *)malloc(V * sizeof(bool));
-    bool *new_out = (bool *)malloc(V * sizeof(bool));
-    bool *new_in  = (bool *)malloc(V * sizeof(bool));
-    if (!opt_out || !poss_in || !new_out || !new_in) {
+    bool *opt_out    = (bool *)malloc(V * sizeof(bool));
+    bool *poss_in    = (bool *)malloc(V * sizeof(bool));
+    bool *new_out    = (bool *)malloc(V * sizeof(bool));
+    bool *new_in     = (bool *)malloc(V * sizeof(bool));
+    bool *forced_out = (bool *)calloc(V, sizeof(bool));
+    if (!opt_out || !poss_in || !new_out || !new_in || !forced_out) {
         for (size_t u = 0; u < V; ++u) free(adj_rules[u]);
         free(adj_rules); free(adj_cnt); free(base_in);
-        free(opt_out); free(poss_in); free(new_out); free(new_in);
+        free(opt_out); free(poss_in); free(new_out); free(new_in); free(forced_out);
         ag_eval_free(ev);
         return false;
     }
 
+    /* Alternating WFS fixpoint coupled with transitive ATMS nogood contraction across ALL node kinds
+     * (premises, evidence, and derived claims), ensuring downstream claims dependent on violated nogoods
+     * deterministically collapse to OUT!
+     */
     bool closure_ok = true;
-    while (true) {
-        for (size_t u = 0; u < V; ++u) opt_out[u] = !ev->is_in[u];
-        if (!ag_horn_worklist_closure(g, base_in, opt_out, adj_rules, adj_cnt, poss_in)) { closure_ok = false; break; }
-        for (size_t u = 0; u < V; ++u) new_out[u] = !poss_in[u];
-        if (!ag_horn_worklist_closure(g, base_in, new_out, adj_rules, adj_cnt, new_in)) { closure_ok = false; break; }
+    for (;;) {
+        memset(ev->is_in, 0, V * sizeof(bool));
+        memset(ev->is_out, 0, V * sizeof(bool));
+        while (true) {
+            for (size_t u = 0; u < V; ++u) opt_out[u] = forced_out[u] || !ev->is_in[u];
+            if (!ag_horn_worklist_closure(g, base_in, opt_out, forced_out, adj_rules, adj_cnt, poss_in)) { closure_ok = false; break; }
+            for (size_t u = 0; u < V; ++u) new_out[u] = forced_out[u] || !poss_in[u];
+            if (!ag_horn_worklist_closure(g, base_in, new_out, forced_out, adj_rules, adj_cnt, new_in)) { closure_ok = false; break; }
 
-        if (memcmp(new_in, ev->is_in, V * sizeof(bool)) == 0 &&
-            memcmp(new_out, ev->is_out, V * sizeof(bool)) == 0) {
-            break;
+            if (memcmp(new_in, ev->is_in, V * sizeof(bool)) == 0 &&
+                memcmp(new_out, ev->is_out, V * sizeof(bool)) == 0) {
+                break;
+            }
+            memcpy(ev->is_in, new_in, V * sizeof(bool));
+            memcpy(ev->is_out, new_out, V * sizeof(bool));
         }
-        memcpy(ev->is_in, new_in, V * sizeof(bool));
-        memcpy(ev->is_out, new_out, V * sizeof(bool));
+        if (!closure_ok) break;
+
+        bool newly_forced = false;
+        for (size_t i = 0; i < g->ng_cnt; ++i) {
+            bool all_in = true;
+            for (size_t k = 0; k < g->nogoods[i].cnt; ++k) {
+                int u = g->nogoods[i].nodes[k];
+                if (!ev->is_in[u]) { all_in = false; break; }
+            }
+            if (all_in) {
+                ev->nogood_violated = true;
+                for (size_t k = 0; k < g->nogoods[i].cnt; ++k) {
+                    int u = g->nogoods[i].nodes[k];
+                    if (!forced_out[u]) {
+                        forced_out[u] = true;
+                        base_in[u] = false;
+                        newly_forced = true;
+                    }
+                }
+            }
+        }
+        if (!newly_forced) break;
     }
 
     for (size_t u = 0; u < V; ++u) free(adj_rules[u]);
     free(adj_rules); free(adj_cnt); free(base_in);
-    free(opt_out); free(poss_in); free(new_out); free(new_in);
+    free(opt_out); free(poss_in); free(new_out); free(new_in); free(forced_out);
     if (!closure_ok) {
         ag_eval_free(ev);
         return false;
     }
-
-    /* Post-WFS ATMS Nogood Check across ALL node kinds (premises, evidence, and derived claims!) */
-    bool *claim_ng_tainted = (bool *)calloc(V, sizeof(bool));
-    if (!claim_ng_tainted) {
-        ag_eval_free(ev);
-        return false;
-    }
-    for (size_t i = 0; i < g->ng_cnt; ++i) {
-        bool all_in = true;
-        for (size_t k = 0; k < g->nogoods[i].cnt; ++k) {
-            int u = g->nogoods[i].nodes[k];
-            if (!ev->is_in[u]) { all_in = false; break; }
-        }
-        if (all_in) {
-            ev->nogood_violated = true;
-            for (size_t k = 0; k < g->nogoods[i].cnt; ++k) {
-                int u = g->nogoods[i].nodes[k];
-                if (g->nodes[u].kind == AN_CLAIM) claim_ng_tainted[u] = true;
-            }
-        }
-    }
-    for (size_t u = 0; u < V; ++u) {
-        if (claim_ng_tainted[u]) {
-            ev->is_in[u] = false;
-            ev->is_out[u] = true;
-        }
-    }
-    free(claim_ng_tainted);
 
     for (size_t u = 0; u < V; ++u) {
         if (!ev->is_in[u] && !ev->is_out[u]) ev->undecided_cnt++;
@@ -883,24 +889,38 @@ int ecsqm_cmd_assurance_case_json(
         return ECSQM_EXIT_FAIL;
     }
 
+    if (incident_ref && !ecsqm_utf8_validate(incident_ref, strlen(incident_ref), true)) {
+        if (err_buf) snprintf(err_buf, err_cap, "incident_ref must be valid NUL-free UTF-8");
+        free(seen_prem);
+        ag_eval_free(&ev_before);
+        ag_free(&g);
+        return ECSQM_EXIT_USAGE;
+    }
+
     ecsqm_buf_t fals_arr;
     ecsqm_buf_init(&fals_arr);
-    ecsqm_buf_puts(&fals_arr, "[");
+    bool fals_ok = ecsqm_buf_puts(&fals_arr, "[");
     size_t unknown_cnt = 0, applied_cnt = 0;
-    for (size_t i = 0; i < falsify_count; ++i) {
+    for (size_t i = 0; i < falsify_count && fals_ok; ++i) {
         int idx = ag_find_node(&g, falsify_ids[i]);
         if (idx < 0 || g.nodes[idx].kind != AN_PREMISE) {
             unknown_cnt++;
         } else if (!seen_prem[idx]) {
             seen_prem[idx] = true;
             snprintf(g.nodes[idx].premise_status, sizeof(g.nodes[idx].premise_status), "falsified");
-            if (applied_cnt > 0) ecsqm_buf_puts(&fals_arr, ",");
-            ecsqm_buf_append_json_str(&fals_arr, g.nodes[idx].id);
+            if (applied_cnt > 0 && !ecsqm_buf_puts(&fals_arr, ",")) { fals_ok = false; break; }
+            if (!ecsqm_buf_append_json_str(&fals_arr, g.nodes[idx].id)) { fals_ok = false; break; }
             applied_cnt++;
         }
     }
-    ecsqm_buf_puts(&fals_arr, "]");
+    if (fals_ok) fals_ok = ecsqm_buf_puts(&fals_arr, "]");
     free(seen_prem);
+    if (!fals_ok) {
+        ecsqm_buf_free(&fals_arr);
+        ag_eval_free(&ev_before);
+        ag_free(&g);
+        return ECSQM_EXIT_FAIL;
+    }
 
     ag_eval_t ev_after;
     if (!ag_evaluate_wfs(&g, &ev_after)) {
@@ -912,22 +932,48 @@ int ecsqm_cmd_assurance_case_json(
 
     ecsqm_buf_t rev_arr;
     ecsqm_buf_init(&rev_arr);
-    ecsqm_buf_puts(&rev_arr, "[");
+    bool rev_ok = ecsqm_buf_puts(&rev_arr, "[");
     size_t rev_cnt = 0;
-    for (size_t u = 0; u < g.node_cnt; ++u) {
+    for (size_t u = 0; u < g.node_cnt && rev_ok; ++u) {
         if (g.nodes[u].kind == AN_CLAIM && ev_before.is_in[u] && !ev_after.is_in[u]) {
-            if (rev_cnt > 0) ecsqm_buf_puts(&rev_arr, ",");
-            ecsqm_buf_append_json_str(&rev_arr, g.nodes[u].id);
+            if (rev_cnt > 0 && !ecsqm_buf_puts(&rev_arr, ",")) { rev_ok = false; break; }
+            if (!ecsqm_buf_append_json_str(&rev_arr, g.nodes[u].id)) { rev_ok = false; break; }
             rev_cnt++;
         }
     }
-    ecsqm_buf_puts(&rev_arr, "]");
+    if (rev_ok) rev_ok = ecsqm_buf_puts(&rev_arr, "]");
+    if (!rev_ok) {
+        ecsqm_buf_free(&fals_arr);
+        ecsqm_buf_free(&rev_arr);
+        ag_eval_free(&ev_before);
+        ag_eval_free(&ev_after);
+        ag_free(&g);
+        return ECSQM_EXIT_FAIL;
+    }
 
     char prev_sha[65];
     memset(prev_sha, '0', 64);
     prev_sha[64] = '\0';
+    char entry_sha[65];
+    memset(entry_sha, '0', 64);
+    entry_sha[64] = '\0';
+
+    ecsqm_file_lock_t jlk;
+    memset(&jlk, 0, sizeof(jlk));
+    bool has_jlock = false;
     if (unknown_cnt == 0 && journal_path && *journal_path) {
+        if (!ecsqm_file_lock_acquire(&jlk, journal_path)) {
+            if (err_buf) snprintf(err_buf, err_cap, "Failed acquiring lock for revocation journal '%s'", journal_path);
+            ecsqm_buf_free(&fals_arr);
+            ecsqm_buf_free(&rev_arr);
+            ag_eval_free(&ev_before);
+            ag_eval_free(&ev_after);
+            ag_free(&g);
+            return ECSQM_EXIT_FAIL;
+        }
+        has_jlock = true;
         if (!verify_existing_revocation_journal(journal_path, prev_sha)) {
+            ecsqm_file_lock_release(&jlk);
             if (err_buf) snprintf(err_buf, err_cap, "Existing revocation journal '%s' unreadable or hash-chain corrupted", journal_path);
             ecsqm_buf_free(&fals_arr);
             ecsqm_buf_free(&rev_arr);
@@ -941,12 +987,21 @@ int ecsqm_cmd_assurance_case_json(
     /* Keys in exact lexicographical ASCII order so canonical dump matches jcore identically */
     ecsqm_buf_t jcore;
     ecsqm_buf_init(&jcore);
-    ecsqm_buf_printf(&jcore, "{\"falsified_premises\":%s,\"incident_ref\":", fals_arr.data ? fals_arr.data : "[]");
-    ecsqm_buf_append_json_str(&jcore, incident_ref ? incident_ref : "");
-    ecsqm_buf_printf(&jcore, ",\"new_gate_verdict\":\"%s\",\"prev_entry_sha256\":\"%s\",\"previous_gate_verdict\":\"%s\",\"revoked_claims\":%s}",
-                     ev_after.verdict, prev_sha, ev_before.verdict, rev_arr.data ? rev_arr.data : "[]");
-    char entry_sha[65];
-    ecsqm_sha256_hex(jcore.data ? jcore.data : "", jcore.len, entry_sha);
+    bool jcore_ok = ecsqm_buf_printf(&jcore, "{\"falsified_premises\":%s,\"incident_ref\":", fals_arr.data) &&
+                    ecsqm_buf_append_json_str(&jcore, incident_ref ? incident_ref : "") &&
+                    ecsqm_buf_printf(&jcore, ",\"new_gate_verdict\":\"%s\",\"prev_entry_sha256\":\"%s\",\"previous_gate_verdict\":\"%s\",\"revoked_claims\":%s}",
+                                     ev_after.verdict, prev_sha, ev_before.verdict, rev_arr.data);
+    if (!jcore_ok || !jcore.data) {
+        if (has_jlock) ecsqm_file_lock_release(&jlk);
+        ecsqm_buf_free(&fals_arr);
+        ecsqm_buf_free(&rev_arr);
+        ecsqm_buf_free(&jcore);
+        ag_eval_free(&ev_before);
+        ag_eval_free(&ev_after);
+        ag_free(&g);
+        return ECSQM_EXIT_FAIL;
+    }
+    ecsqm_sha256_hex(jcore.data, jcore.len, entry_sha);
 
     /* Never pollute disk journal when unknown premises were rejected */
     if (unknown_cnt == 0 && journal_path && *journal_path) {
@@ -955,6 +1010,10 @@ int ecsqm_cmd_assurance_case_json(
         bool lok = ecsqm_buf_printf(&jline, "{\"entry_sha256\":\"%s\",\"core\":%s}\n", entry_sha, jcore.data);
         bool wrote = lok && ecsqm_write_file_atomic_or_append(journal_path, jline.data, jline.len, true, true);
         ecsqm_buf_free(&jline);
+        if (has_jlock) {
+            ecsqm_file_lock_release(&jlk);
+            has_jlock = false;
+        }
         if (!wrote) {
             if (err_buf) snprintf(err_buf, err_cap, "Failed persisting fsynced revocation journal '%s'", journal_path);
             ecsqm_buf_free(&fals_arr);
@@ -966,6 +1025,7 @@ int ecsqm_cmd_assurance_case_json(
             return ECSQM_EXIT_FAIL;
         }
     }
+    if (has_jlock) ecsqm_file_lock_release(&jlk);
 
     ecsqm_buf_t tmp;
     ecsqm_buf_init(&tmp);
@@ -1194,11 +1254,13 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
 
     if (cand_n == 0) {
         free(cands);
-        ecsqm_buf_printf(json_out,
+        if (!ecsqm_buf_printf(json_out,
             "{\"verdict\":\"HOLD_ALL_DELIVERABLES_STALE\",\"resolved_topic_count\":0,\"held_topic_count\":0,"
             "\"duplicates_eliminated\":%zu,\"stale_rejected_count\":%zu,"
             "\"preserved_dissent_count\":%zu,\"resolved_topics\":{}}",
-            dup_rm, stale_rm, counter_ev_cnt);
+            dup_rm, stale_rm, counter_ev_cnt)) {
+            return ECSQM_EXIT_FAIL;
+        }
         return ECSQM_EXIT_HOLD;
     }
 
@@ -1212,10 +1274,10 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
 
     ecsqm_buf_t topics_json;
     ecsqm_buf_init(&topics_json);
-    ecsqm_buf_puts(&topics_json, "{");
+    bool tj_ok = ecsqm_buf_puts(&topics_json, "{");
     bool first_topic = true;
 
-    for (size_t i = 0; i < cand_n; ++i) {
+    for (size_t i = 0; i < cand_n && tj_ok; ++i) {
         if (used[i]) continue;
         size_t gn = 0;
         for (size_t j = i; j < cand_n; ++j) {
@@ -1234,9 +1296,9 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
             }
         }
 
-        if (!first_topic) ecsqm_buf_puts(&topics_json, ",");
+        if (!first_topic) tj_ok = tj_ok && ecsqm_buf_puts(&topics_json, ",");
         first_topic = false;
-        ecsqm_buf_append_json_str(&topics_json, grp[0].topic);
+        tj_ok = tj_ok && ecsqm_buf_append_json_str(&topics_json, grp[0].topic);
 
         bool top_valid = (grp[0].constraint_ok && grp[0].real_ev_cnt > 0);
         bool strictly_beats_ru = true;
@@ -1251,27 +1313,29 @@ int ecsqm_cmd_synthesize_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
 
         if (top_valid && strictly_beats_ru) {
             resolved_cnt++;
-            ecsqm_buf_puts(&topics_json, ":{\"status\":\"resolved_by_evidence_and_revision_not_votes\",\"winner\":{\"task_id\":");
-            ecsqm_buf_append_json_str(&topics_json, grp[0].task_id);
-            ecsqm_buf_puts(&topics_json, ",\"position\":");
-            ecsqm_buf_append_json_str(&topics_json, grp[0].position);
-            ecsqm_buf_printf(&topics_json, ",\"input_revision\":%lld}}", (long long)grp[0].input_rev);
+            tj_ok = tj_ok &&
+                    ecsqm_buf_puts(&topics_json, ":{\"status\":\"resolved_by_evidence_and_revision_not_votes\",\"winner\":{\"task_id\":") &&
+                    ecsqm_buf_append_json_str(&topics_json, grp[0].task_id) &&
+                    ecsqm_buf_puts(&topics_json, ",\"position\":") &&
+                    ecsqm_buf_append_json_str(&topics_json, grp[0].position) &&
+                    ecsqm_buf_printf(&topics_json, ",\"input_revision\":%lld}}", (long long)grp[0].input_rev);
         } else {
             held_cnt++;
-            ecsqm_buf_puts(&topics_json, ":{\"status\":\"unresolved_tie_or_unverified_held\",\"vote_counts_ignored\":true}");
+            tj_ok = tj_ok && ecsqm_buf_puts(&topics_json, ":{\"status\":\"unresolved_tie_or_unverified_held\",\"vote_counts_ignored\":true}");
         }
     }
-    ecsqm_buf_puts(&topics_json, "}");
+    tj_ok = tj_ok && ecsqm_buf_puts(&topics_json, "}");
 
     bool all_ok = (resolved_cnt > 0 && held_cnt == 0);
     ecsqm_buf_t tmp_out;
     ecsqm_buf_init(&tmp_out);
-    bool eok = ecsqm_buf_printf(&tmp_out,
+    bool eok = tj_ok && topics_json.data != NULL &&
+        ecsqm_buf_printf(&tmp_out,
         "{\"verdict\":\"%s\",\"resolved_topic_count\":%zu,\"held_topic_count\":%zu,"
         "\"duplicates_eliminated\":%zu,\"stale_rejected_count\":%zu,"
         "\"preserved_dissent_count\":%zu,\"resolved_topics\":%s}",
         all_ok ? "SYNTHESIZED_VERIFIED" : "HOLD_UNRESOLVED_CONFLICTS",
-        resolved_cnt, held_cnt, dup_rm, stale_rm, dissent_cnt, topics_json.data ? topics_json.data : "{}") &&
+        resolved_cnt, held_cnt, dup_rm, stale_rm, dissent_cnt, topics_json.data) &&
         ecsqm_buf_append(json_out, tmp_out.data, tmp_out.len);
 
     ecsqm_buf_free(&tmp_out);

@@ -37,9 +37,6 @@ static bool json_is_clean_str(const ecsqm_json_t *v, bool require_nonempty) {
 static bool normalize_ws_lower(const ecsqm_json_t *v, ecsqm_buf_t *out) {
     if (!out) return false;
     if (!v) return ecsqm_buf_puts(out, "null");
-    if (v->kind == ECSQM_JSON_OBJ || v->kind == ECSQM_JSON_ARR) {
-        return ecsqm_json_dump_canonical(v, out, false);
-    }
     ecsqm_buf_t raw;
     ecsqm_buf_init(&raw);
     bool rok = false;
@@ -94,6 +91,121 @@ static bool json_vals_equal(const ecsqm_json_t *a, const ecsqm_json_t *b, bool *
     ecsqm_buf_free(&ba);
     ecsqm_buf_free(&bb);
     return true;
+}
+
+static bool json_num_exact(const ecsqm_json_t *obj, const char *key, bool *out_is_int, int64_t *out_i, double *out_f) {
+    const ecsqm_json_t *v = ecsqm_json_get(obj, key);
+    if (!v) return false;
+    if (v->kind == ECSQM_JSON_INT) {
+        *out_is_int = true;
+        *out_i = v->u.i;
+        *out_f = (double)v->u.i;
+        return true;
+    }
+    if (v->kind == ECSQM_JSON_FLOAT && isfinite(v->u.f)) {
+        *out_is_int = false;
+        *out_i = 0;
+        *out_f = v->u.f;
+        return true;
+    }
+    return false;
+}
+
+static bool double_to_exact_i64_if_integral(double x, int64_t *out_i) {
+    const double I64_MIN_D = -9223372036854775808.0; /* -2^63 exact in IEEE-754 binary64 */
+    const double I64_LIM_D =  9223372036854775808.0; /* +2^63 exact in IEEE-754 binary64 */
+    if (isfinite(x) && trunc(x) == x && x >= I64_MIN_D && x < I64_LIM_D) {
+        *out_i = (int64_t)x;
+        return true;
+    }
+    return false;
+}
+
+static bool u64_dist_le_tol(bool overflow64, uint64_t udiff, double tol) {
+    const double TWO64 = 18446744073709551616.0; /* 2^64 exact in IEEE-754 binary64 */
+    if (tol < 0.0 || !isfinite(tol)) return false;
+    if (tol == 0.0) return !overflow64 && (udiff == 0ULL);
+    if (!overflow64) {
+        if (tol >= TWO64) return true;
+        uint64_t ti = (uint64_t)floor(tol);
+        return udiff <= ti;
+    }
+    if (tol < TWO64) return false;
+    double excess_tol = tol - TWO64;
+    if (excess_tol >= TWO64) return true;
+    return udiff <= (uint64_t)floor(excess_tol);
+}
+
+static bool u64_plus_frac_le_tol(bool overflow64, uint64_t int_part, double frac_part, double tol) {
+    const double TWO64 = 18446744073709551616.0;
+    if (tol < 0.0 || !isfinite(tol)) return false;
+    if (tol == 0.0) return !overflow64 && (int_part == 0ULL) && (frac_part == 0.0);
+    if (!overflow64) {
+        if (tol >= TWO64) return true;
+        double t_fl = floor(tol);
+        uint64_t ti = (uint64_t)t_fl;
+        double tf = tol - t_fl;
+        if (int_part < ti) return true;
+        if (int_part > ti) return false;
+        return frac_part <= tf;
+    }
+    if (tol < TWO64) return false;
+    double excess_tol = tol - TWO64;
+    if (excess_tol >= TWO64) return true;
+    double et_fl = floor(excess_tol);
+    uint64_t eti = (uint64_t)et_fl;
+    double etf = excess_tol - et_fl;
+    if (int_part < eti) return true;
+    if (int_part > eti) return false;
+    return frac_part <= etf;
+}
+
+static bool exact_num_abs_diff_le(bool a_int, int64_t ai, double af, bool b_int, int64_t bi, double bf, double tol) {
+    if (!a_int && double_to_exact_i64_if_integral(af, &ai)) a_int = true;
+    if (!b_int && double_to_exact_i64_if_integral(bf, &bi)) b_int = true;
+    if (a_int && b_int) {
+        uint64_t udiff = (ai >= bi) ? ((uint64_t)ai - (uint64_t)bi) : ((uint64_t)bi - (uint64_t)ai);
+        return u64_dist_le_tol(false, udiff, tol);
+    }
+    if (a_int != b_int) {
+        int64_t iv = a_int ? ai : bi;
+        double  fv = a_int ? bf : af;
+        const double I64_MIN_D = -9223372036854775808.0;
+        const double I64_LIM_D =  9223372036854775808.0;
+        const double TWO64     =  18446744073709551616.0;
+        if (!isfinite(fv)) return false;
+        if (fv >= I64_MIN_D && fv < I64_LIM_D) {
+            int64_t f_fl = (int64_t)floor(fv);
+            double  f_rem = fv - (double)f_fl;
+            if (iv > f_fl) {
+                uint64_t k = (uint64_t)iv - (uint64_t)f_fl;
+                return u64_plus_frac_le_tol(false, k - 1ULL, 1.0 - f_rem, tol);
+            } else {
+                uint64_t k = (uint64_t)f_fl - (uint64_t)iv;
+                return u64_plus_frac_le_tol(false, k, f_rem, tol);
+            }
+        }
+        if (fv >= I64_LIM_D && fv < TWO64) {
+            uint64_t fu = (uint64_t)fv;
+            if (iv >= 0) return u64_dist_le_tol(false, fu - (uint64_t)iv, tol);
+            uint64_t imag = 0ULL - (uint64_t)iv;
+            bool ov = (fu > UINT64_MAX - imag);
+            return u64_dist_le_tol(ov, fu + imag, tol);
+        }
+        if (fv < I64_MIN_D && fv > -TWO64) {
+            uint64_t fu = (uint64_t)(-fv);
+            if (iv < 0) {
+                uint64_t imag = 0ULL - (uint64_t)iv;
+                return u64_dist_le_tol(false, fu - imag, tol);
+            }
+            uint64_t ipos = (uint64_t)iv;
+            bool ov = (fu > UINT64_MAX - ipos);
+            return u64_dist_le_tol(ov, fu + ipos, tol);
+        }
+    }
+    long double la = a_int ? (long double)ai : (long double)af;
+    long double lb = b_int ? (long double)bi : (long double)bf;
+    return fabsl(la - lb) <= (long double)tol;
 }
 
 static bool str_in_json_arr(const ecsqm_json_t *arr, const char *s) {
@@ -279,7 +391,15 @@ static bool eval_checklist(const ecsqm_json_t *cases, ecsqm_buf_t *out, int *rc_
 
             bool e_ok = true;
             if (exp && exp->kind != ECSQM_JSON_NULL) {
-                if ((act->kind == ECSQM_JSON_BOOL) != (exp->kind == ECSQM_JSON_BOOL)) {
+                bool a_int = false, ex_int = false;
+                int64_t ai = 0, exi = 0;
+                double af = 0.0, exf = 0.0;
+                if (json_num_exact(c, "actual", &a_int, &ai, &af) &&
+                    json_num_exact(c, "expected", &ex_int, &exi, &exf)) {
+                    e_ok = exact_num_abs_diff_le(a_int, ai, af, ex_int, exi, exf, 0.0);
+                } else if ((act->kind == ECSQM_JSON_BOOL) != (exp->kind == ECSQM_JSON_BOOL) ||
+                           ((act->kind == ECSQM_JSON_INT || act->kind == ECSQM_JSON_FLOAT) !=
+                            (exp->kind == ECSQM_JSON_INT || exp->kind == ECSQM_JSON_FLOAT))) {
                     e_ok = false;
                 } else {
                     ecsqm_buf_t en; ecsqm_buf_init(&en);
@@ -335,10 +455,12 @@ static bool eval_checklist(const ecsqm_json_t *cases, ecsqm_buf_t *out, int *rc_
                 if (err_buf) snprintf(err_buf, err_cap, "INV tolerance must be finite >= 0");
                 return false;
             }
+            bool b_int = false, p_int = false;
+            int64_t bi = 0, pi = 0;
             double bf = 0, pf = 0;
-            if (ecsqm_json_get_num(c, "baseline_output", &bf) && ecsqm_json_get_num(c, "perturbed_output", &pf)) {
-                long double diff = fabsl((long double)bf - (long double)pf);
-                passed = (diff <= (long double)tol);
+            if (json_num_exact(c, "baseline_output", &b_int, &bi, &bf) &&
+                json_num_exact(c, "perturbed_output", &p_int, &pi, &pf)) {
+                passed = exact_num_abs_diff_le(b_int, bi, bf, p_int, pi, pf, tol);
             } else if ((bo->kind == ECSQM_JSON_BOOL) != (po->kind == ECSQM_JSON_BOOL) ||
                        ((bo->kind == ECSQM_JSON_INT || bo->kind == ECSQM_JSON_FLOAT) != (po->kind == ECSQM_JSON_INT || po->kind == ECSQM_JSON_FLOAT))) {
                 passed = false;
@@ -367,16 +489,26 @@ static bool eval_checklist(const ecsqm_json_t *cases, ecsqm_buf_t *out, int *rc_
                 passed = (strcmp(bn.data, an.data) != 0);
                 ecsqm_buf_free(&bn); ecsqm_buf_free(&an);
             } else {
+                bool b_int = false, a_int = false;
+                int64_t bi = 0, ai = 0;
                 double bf = 0, af = 0;
-                if (!ecsqm_json_get_num(c, "before_score", &bf) || !ecsqm_json_get_num(c, "after_score", &af) ||
-                    !isfinite(bf) || !isfinite(af)) {
+                if (!json_num_exact(c, "before_score", &b_int, &bi, &bf) ||
+                    !json_num_exact(c, "after_score", &a_int, &ai, &af)) {
                     if (err_buf) snprintf(err_buf, err_cap, "DIR case requires finite numeric before_score & after_score");
                     return false;
                 }
-                if (strcmp(dir, "strict_increase") == 0) passed = (af > bf);
-                else if (strcmp(dir, "strict_decrease") == 0) passed = (af < bf);
-                else if (strcmp(dir, "non_decreasing") == 0) passed = (af >= bf);
-                else if (strcmp(dir, "non_increasing") == 0) passed = (af <= bf);
+                int cmp = 0;
+                if (b_int && a_int) {
+                    cmp = (ai > bi) ? 1 : ((ai < bi) ? -1 : 0);
+                } else {
+                    long double lb = b_int ? (long double)bi : (long double)bf;
+                    long double la = a_int ? (long double)ai : (long double)af;
+                    cmp = (la > lb) ? 1 : ((la < lb) ? -1 : 0);
+                }
+                if (strcmp(dir, "strict_increase") == 0) passed = (cmp > 0);
+                else if (strcmp(dir, "strict_decrease") == 0) passed = (cmp < 0);
+                else if (strcmp(dir, "non_decreasing") == 0) passed = (cmp >= 0);
+                else if (strcmp(dir, "non_increasing") == 0) passed = (cmp <= 0);
                 else {
                     if (err_buf) snprintf(err_buf, err_cap, "Invalid DIR direction '%s'", dir);
                     return false;
@@ -400,6 +532,34 @@ static bool eval_checklist(const ecsqm_json_t *cases, ecsqm_buf_t *out, int *rc_
                             tot, ok_cnt, fam_ok[0], fam_ok[1], fam_ok[2]) &&
            ecsqm_rational_to_json(&m, out) &&
            ecsqm_buf_puts(out, "}");
+}
+
+typedef struct {
+    int64_t  hi;
+    uint64_t lo;
+} s128_c11_t;
+
+static s128_c11_t s128_from_i64(int64_t x) {
+    s128_c11_t r;
+    r.hi = (x < 0) ? -1 : 0;
+    r.lo = (uint64_t)x;
+    return r;
+}
+
+static s128_c11_t s128_add(s128_c11_t a, s128_c11_t b) {
+    s128_c11_t r;
+    r.lo = a.lo + b.lo;
+    int64_t carry = (r.lo < a.lo) ? 1 : 0;
+    r.hi = a.hi + b.hi + carry;
+    return r;
+}
+
+static s128_c11_t s128_sub(s128_c11_t a, s128_c11_t b) {
+    s128_c11_t r;
+    int64_t borrow = (a.lo < b.lo) ? 1 : 0;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - borrow;
+    return r;
 }
 
 /* 3) Metamorphic Relations (with Multiset Multiplicity Two-Pointer Scan) */
@@ -446,16 +606,20 @@ static bool eval_metamorphic(const ecsqm_json_t *pairs, ecsqm_buf_t *out, int *r
             return false;
         }
         double tol = 1e-6;
-        if (ecsqm_json_get(it, "abs_tol") && (!ecsqm_json_get_num(it, "abs_tol", &tol) || !isfinite(tol) || tol < 0.0)) {
+        bool has_explicit_tol = (ecsqm_json_get(it, "abs_tol") != NULL);
+        if (has_explicit_tol && (!ecsqm_json_get_num(it, "abs_tol", &tol) || !isfinite(tol) || tol < 0.0)) {
             if (err_buf) snprintf(err_buf, err_cap, "abs_tol must be finite >= 0");
             return false;
         }
 
         bool ok = false;
         if (strcmp(rel, "equivalence") == 0) {
+            bool s_int = false, f_int = false;
+            int64_t si = 0, fi = 0;
             double sf = 0, ff = 0;
-            if (ecsqm_json_get_num(it, "source_output", &sf) && ecsqm_json_get_num(it, "followup_output", &ff)) {
-                ok = fabsl((long double)sf - (long double)ff) <= (long double)tol;
+            if (json_num_exact(it, "source_output", &s_int, &si, &sf) &&
+                json_num_exact(it, "followup_output", &f_int, &fi, &ff)) {
+                ok = exact_num_abs_diff_le(s_int, si, sf, f_int, fi, ff, tol);
             } else if ((src->kind == ECSQM_JSON_BOOL) != (fol->kind == ECSQM_JSON_BOOL) ||
                        ((src->kind == ECSQM_JSON_INT || src->kind == ECSQM_JSON_FLOAT) != (fol->kind == ECSQM_JSON_INT || fol->kind == ECSQM_JSON_FLOAT))) {
                 ok = false;
@@ -468,20 +632,81 @@ static bool eval_metamorphic(const ecsqm_json_t *pairs, ecsqm_buf_t *out, int *r
                 ecsqm_buf_free(&sb); ecsqm_buf_free(&fb);
             }
         } else if (strcmp(rel, "additive_shift") == 0) {
+            bool s_int = false, f_int = false, d_int = true;
+            int64_t si = 0, fi = 0, di = 0;
             double sf = 0, ff = 0, delta = 0.0;
-            if (!ecsqm_json_get_num(it, "source_output", &sf) || !ecsqm_json_get_num(it, "followup_output", &ff) ||
-                !isfinite(sf) || !isfinite(ff)) {
+            if (!json_num_exact(it, "source_output", &s_int, &si, &sf) ||
+                !json_num_exact(it, "followup_output", &f_int, &fi, &ff)) {
                 if (err_buf) snprintf(err_buf, err_cap, "additive_shift requires finite numeric outputs");
                 return false;
             }
-            if (ecsqm_json_get(it, "expected_delta") && (!ecsqm_json_get_num(it, "expected_delta", &delta) || !isfinite(delta))) {
+            if (ecsqm_json_get(it, "expected_delta") && !json_num_exact(it, "expected_delta", &d_int, &di, &delta)) {
                 if (err_buf) snprintf(err_buf, err_cap, "expected_delta must be finite");
                 return false;
             }
-            long double lhs = (long double)ff - ((long double)sf + (long double)delta);
-            long double scale = fmaxl(1.0L, fmaxl(fabsl((long double)sf), fabsl((long double)ff)));
-            long double eff_tol = fmaxl((long double)tol, scale * (long double)DBL_EPSILON * 8.0L);
-            ok = isfinite((double)lhs) && (fabsl(lhs) <= eff_tol);
+            if (!s_int && double_to_exact_i64_if_integral(sf, &si)) s_int = true;
+            if (!f_int && double_to_exact_i64_if_integral(ff, &fi)) f_int = true;
+            if (!d_int && double_to_exact_i64_if_integral(delta, &di)) d_int = true;
+            const double I64_MIN_D = -9223372036854775808.0;
+            const double I64_LIM_D =  9223372036854775808.0;
+            bool s_in63 = s_int || (sf >= I64_MIN_D && sf < I64_LIM_D);
+            bool f_in63 = f_int || (ff >= I64_MIN_D && ff < I64_LIM_D);
+            bool d_in63 = d_int || (delta >= I64_MIN_D && delta < I64_LIM_D);
+
+            if (s_in63 && f_in63 && d_in63) {
+                int64_t si_q = s_int ? si : (int64_t)floor(sf);
+                double  s_rem = s_int ? 0.0 : (sf - (double)si_q);
+                int64_t fi_q = f_int ? fi : (int64_t)floor(ff);
+                double  f_rem = f_int ? 0.0 : (ff - (double)fi_q);
+                int64_t di_q = d_int ? di : (int64_t)floor(delta);
+                double  d_rem = d_int ? 0.0 : (delta - (double)di_q);
+
+                s128_c11_t I = s128_sub(s128_sub(s128_from_i64(fi_q), s128_from_i64(si_q)), s128_from_i64(di_q));
+                double rem_err = f_rem - s_rem - d_rem;
+                int64_t r_fl = (int64_t)floor(rem_err);
+                double  r_fr = rem_err - (double)r_fl;
+                I = s128_add(I, s128_from_i64(r_fl));
+
+                uint64_t mag_hi = 0, mag_lo = 0;
+                double mag_frac = 0.0;
+                if (I.hi >= 0) {
+                    mag_hi = (uint64_t)I.hi;
+                    mag_lo = I.lo;
+                    mag_frac = r_fr;
+                } else if (r_fr == 0.0) {
+                    mag_lo = 0ULL - I.lo;
+                    mag_hi = (uint64_t)(~I.hi) + (I.lo == 0ULL ? 1ULL : 0ULL);
+                    mag_frac = 0.0;
+                } else {
+                    s128_c11_t neg_m1 = s128_sub(s128_sub(s128_from_i64(0), I), s128_from_i64(1));
+                    mag_hi = (uint64_t)neg_m1.hi;
+                    mag_lo = neg_m1.lo;
+                    mag_frac = 1.0 - r_fr;
+                }
+
+                double eff_tol_d = tol;
+                if (!has_explicit_tol && !(s_int && f_int && d_int)) {
+                    double scale_d = fmax(1.0, fmax(fabs(s_int ? (double)si : sf), fabs(f_int ? (double)fi : ff)));
+                    eff_tol_d = fmax(tol, scale_d * DBL_EPSILON * 8.0);
+                }
+                if (mag_hi >= 2ULL) {
+                    const double TWO64 = 18446744073709551616.0;
+                    ok = ((double)mag_hi * TWO64 + (double)mag_lo + mag_frac) <= eff_tol_d;
+                } else {
+                    ok = u64_plus_frac_le_tol(mag_hi == 1ULL, mag_lo, mag_frac, eff_tol_d);
+                }
+            } else {
+                long double ls = s_int ? (long double)si : (long double)sf;
+                long double lf = f_int ? (long double)fi : (long double)ff;
+                long double ld = d_int ? (long double)di : (long double)delta;
+                long double lhs = lf - (ls + ld);
+                long double eff_tol = (long double)tol;
+                if (!has_explicit_tol) {
+                    long double scale = fmaxl(1.0L, fmaxl(fabsl(ls), fabsl(lf)));
+                    eff_tol = fmaxl((long double)tol, scale * (long double)DBL_EPSILON * 8.0L);
+                }
+                ok = isfinite((double)lhs) && (fabsl(lhs) <= eff_tol);
+            }
         } else if (strcmp(rel, "subset") == 0 || strcmp(rel, "superset") == 0 || strcmp(rel, "permutation_invariant") == 0) {
             if (src->kind != ECSQM_JSON_ARR || fol->kind != ECSQM_JSON_ARR) {
                 if (err_buf) snprintf(err_buf, err_cap, "Sequence metamorphic relation '%s' requires JSON arrays (string/object rejected)", rel);
@@ -1063,8 +1288,17 @@ static bool eval_dataset_contamination(const ecsqm_json_t *payload, ecsqm_buf_t 
         pos = (size_t)(txt_h & txt_map.mask);
         while (txt_map.keys[pos] != 0) {
             if (txt_map.keys[pos] == txt_h) {
-                uf_union(uf, txt_map.vals[pos], i);
-                break;
+                size_t prev = txt_map.vals[pos];
+                ecsqm_buf_t prev_nb;
+                ecsqm_buf_init(&prev_nb);
+                bool pok = normalize_ws_lower(ecsqm_json_get(recs->u.arr.items[prev], "text"), &prev_nb) && prev_nb.data != NULL;
+                bool eq = pok && (prev_nb.len == nb.len && memcmp(prev_nb.data, nb.data, nb.len) == 0);
+                ecsqm_buf_free(&prev_nb);
+                if (!pok) { ecsqm_buf_free(&nb); goto fail_cleanup; }
+                if (eq) {
+                    uf_union(uf, prev, i);
+                    break;
+                }
             }
             pos = (pos + 1) & txt_map.mask;
         }
@@ -1128,8 +1362,8 @@ static bool eval_dataset_contamination(const ecsqm_json_t *payload, ecsqm_buf_t 
             if (hs64_has(&short_subseq_hs, hash_u64_span(tok_buf, nt))) {
                 ov = 1.0;
             } else if (nt >= 3) {
-                /* Sliding sub-window overlap for short holdout strings (e.g. 6/7 near-verbatim leak) */
-                size_t sub_w = nt >= 4 ? (nt - 1) : 3;
+                /* Sliding sub-window overlap for short holdout strings (e.g. 2/3 or 6/7 near-verbatim leak) */
+                size_t sub_w = nt - 1;
                 size_t tot_s = nt - sub_w + 1, hit_s = 0;
                 for (size_t j = 0; j < tot_s; ++j) {
                     if (hs64_has(&short_subseq_hs, hash_u64_span(tok_buf + j, sub_w))) hit_s++;

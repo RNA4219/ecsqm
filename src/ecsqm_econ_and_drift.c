@@ -239,7 +239,7 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
     }
     if (!isfinite(exp_share) || !isfinite(alpha) || !isfinite(tau) || !isfinite(max_reg) ||
         exp_share <= 0.0 || exp_share >= 1.0 || alpha < 1e-12 || alpha >= 0.5 ||
-        tau <= 0.0 || tau > 10.0 || max_reg < 0.0 || max_reg >= 1.0 || min_prom < 1) {
+        tau < 1e-6 || tau > 10.0 || max_reg < 0.0 || max_reg >= 1.0 || min_prom < 1) {
         if (err_buf) snprintf(err_buf, err_cap, "msprt hyperparameters out of valid domain");
         return ECSQM_EXIT_USAGE;
     }
@@ -288,11 +288,15 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
         double diff = pc - pb;
         double excess = fmax(0.0, diff - max_reg);
         double pc_s = ((double)ec + 1.0) / ((double)nc + 2.0);
+        double qc_s = ((double)(nc - ec) + 1.0) / ((double)nc + 2.0);
         double pb_s = ((double)eb + 1.0) / ((double)nb + 2.0);
+        double qb_s = ((double)(nb - eb) + 1.0) / ((double)nb + 2.0);
         double p_pool = ((double)ec + (double)eb + 1.0) / ((double)nc + (double)nb + 2.0);
-        double vn_unpooled = (pc_s * (1.0 - pc_s) / (double)nc) + (pb_s * (1.0 - pb_s) / (double)nb);
-        double vn_pooled   = p_pool * (1.0 - p_pool) * (1.0 / (double)nc + 1.0 / (double)nb);
-        double vn = fmax(vn_unpooled, vn_pooled);
+        double q_pool = ((double)(nc - ec) + (double)(nb - eb) + 1.0) / ((double)nc + (double)nb + 2.0);
+        double vn_unpooled = (pc_s * qc_s / (double)nc) + (pb_s * qb_s / (double)nb);
+        double vn_pooled   = p_pool * q_pool * (1.0 / (double)nc + 1.0 / (double)nb);
+        double vn_floor    = 1.0 / ((double)nc * ((double)nc + 2.0)) + 1.0 / ((double)nb * ((double)nb + 2.0));
+        double vn = fmax(vn_floor, fmax(vn_unpooled, vn_pooled));
         double tau2 = tau * tau;
 
         double lam_n = 1.0;
@@ -319,14 +323,14 @@ static int eval_msprt_canary(const ecsqm_json_t *payload, ecsqm_buf_t *out, char
             for (int k = 0; k < 8; ++k) {
                 double beta_k = F_GRID[k] / p0_eff;
                 log_grid_w[k] += eff_de * log1p(beta_k * (1.0 - p0_eff)) + eff_dok * log1p(-F_GRID[k]);
-                if (log_grid_w[k] > 27.6310211159) log_grid_w[k] = 27.6310211159;
+                if (log_grid_w[k] > 700.0) log_grid_w[k] = 700.0;
                 if (log_grid_w[k] < -700.0) log_grid_w[k] = -700.0;
                 if (log_grid_w[k] > max_lw) max_lw = log_grid_w[k];
             }
             double sum_exp = 0.0;
             for (int k = 0; k < 8; ++k) sum_exp += exp(log_grid_w[k] - max_lw);
             double log_mix = max_lw + log(sum_exp / 8.0);
-            if (log_mix > 27.6310211159) log_mix = 27.6310211159;
+            if (log_mix > 700.0) log_mix = 700.0;
             e_wealth = exp(log_mix);
 
             prev_nc = nc;
@@ -400,11 +404,12 @@ static int eval_slo_burn(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *er
         return ECSQM_EXIT_USAGE;
     }
     double slo = 0.999;
-    if (!get_opt_num_strict(payload, "slo_target", &slo) || !isfinite(slo) || slo < 0.5 || slo >= 1.0) {
-        if (err_buf) snprintf(err_buf, err_cap, "slo_target must be finite number in [0.5, 1.0)");
+    if (!get_opt_num_strict(payload, "slo_target", &slo) || !isfinite(slo) || slo < 0.5 || slo > 0.999999) {
+        if (err_buf) snprintf(err_buf, err_cap, "slo_target must be finite number in [0.5, 0.999999]");
         return ECSQM_EXIT_USAGE;
     }
-    double budget_frac = 1.0 - slo;
+    long double budget_frac = 1.0L - (long double)slo;
+    const long double BURN_EPS = 1e-9L;
 
     const ecsqm_json_t *r30 = ecsqm_json_get(payload, "thirty_day_total_requests");
     const ecsqm_json_t *e30 = ecsqm_json_get(payload, "thirty_day_total_errors");
@@ -439,8 +444,8 @@ static int eval_slo_burn(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *er
             return ECSQM_EXIT_USAGE;
         }
         if (wr > max_win_requests) max_win_requests = wr;
-        double wb = (wr > 0 ? ((double)we / (double)wr) : 0.0) / budget_frac;
-        double c = wb * (wh / 720.0);
+        long double wb = (wr > 0 ? ((long double)we / (long double)wr) : 0.0L) / budget_frac;
+        double c = (double)(wb * ((long double)wh / 720.0L));
         if (c > max_win_consumed) max_win_consumed = c;
     }
 
@@ -468,10 +473,11 @@ static int eval_slo_burn(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *er
         }
         evaluated++;
 
-        double lb = (lreq > 0 ? ((double)lerr / (double)lreq) : 0.0) / budget_frac;
-        double sb = (sreq > 0 ? ((double)serr / (double)sreq) : 0.0) / budget_frac;
-        if (lb >= DEF_TIERS[i].th && sreq == 0) blackholes++;
-        if (lb >= DEF_TIERS[i].th && sb >= DEF_TIERS[i].th) {
+        long double lb = (lreq > 0 ? ((long double)lerr / (long double)lreq) : 0.0L) / budget_frac;
+        long double sb = (sreq > 0 ? ((long double)serr / (long double)sreq) : 0.0L) / budget_frac;
+        long double th = (long double)DEF_TIERS[i].th;
+        if (lb + BURN_EPS >= th && sreq == 0) blackholes++;
+        if (lb + BURN_EPS >= th && sb + BURN_EPS >= th) {
             if (strcmp(DEF_TIERS[i].sev, "page") == 0) pages++;
             else tickets++;
         }
@@ -487,10 +493,10 @@ static int eval_slo_burn(const ecsqm_json_t *payload, ecsqm_buf_t *out, char *er
 
     double consumed = max_win_consumed;
     if (has_30d) {
-        double c30 = (double)te30 / fmax(1e-12, (double)tr30 * budget_frac);
+        double c30 = (double)((long double)te30 / fmaxl(1e-12L, (long double)tr30 * budget_frac));
         if (c30 > consumed) consumed = c30;
     }
-    bool budget_exhausted = (consumed >= 1.0 - 1e-12);
+    bool budget_exhausted = (consumed >= 1.0 - 1e-9);
     if (consumed > 1.0) consumed = 1.0;
     if (consumed < 0.0) consumed = 0.0;
 
@@ -552,7 +558,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
     int rc = ECSQM_EXIT_OK;
     ecsqm_buf_t tmp_out;
     ecsqm_buf_init(&tmp_out);
-    ecsqm_buf_puts(&tmp_out, "{");
+    bool buf_ok = ecsqm_buf_puts(&tmp_out, "{");
     bool need_comma = false;
 
     if (ev) {
@@ -613,7 +619,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
         const char *dec = floor_override ? "MANDATORY_SAFETY_FLOOR_ENFORCED"
                         : (eff_k > 0 ? "EXECUTE_OPTIMAL_PASS_K_TRIALS" : "STOP_TESTING_AND_APPLY_PRIOR_DECISION");
 
-        ecsqm_buf_printf(&tmp_out,
+        buf_ok = buf_ok && ecsqm_buf_printf(&tmp_out,
             "\"evsi_pass_k\":{\"decision\":\"%s\",\"economically_optimal_k\":%lld,\"effective_required_k\":%lld,"
             "\"max_enbs_net_benefit\":%.4f,\"expected_agent_pass_hat_effective_k\":%.6f}",
             dec, (long long)best_k, (long long)eff_k, best_enbs, pow(obs_p, (double)eff_k));
@@ -641,7 +647,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
             return ECSQM_EXIT_USAGE;
         }
 
-        if (need_comma) ecsqm_buf_puts(&tmp_out, ",");
+        if (need_comma) buf_ok = buf_ok && ecsqm_buf_puts(&tmp_out, ",");
         double traffic_erlangs = arr / srv;
         double rho = traffic_erlangs / (double)servers;
         if (!isfinite(rho)) {
@@ -657,7 +663,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
 
         if (rho >= 1.0) {
             rc = ECSQM_EXIT_FAIL;
-            ecsqm_buf_printf(&tmp_out,
+            buf_ok = buf_ok && ecsqm_buf_printf(&tmp_out,
                 "\"kingman_queue_slack\":{\"verdict\":\"UNSTABLE_QUEUE_EXPLOSION\",\"utilization_rho\":%.5f,"
                 "\"throttle_required\":true,\"recommended_min_servers\":%lld}", rho, (long long)min_srv);
         } else {
@@ -672,7 +678,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
             }
             bool over = (rho > cap);
             if (over && rc == ECSQM_EXIT_OK) rc = ECSQM_EXIT_HOLD;
-            ecsqm_buf_printf(&tmp_out,
+            buf_ok = buf_ok && ecsqm_buf_printf(&tmp_out,
                 "\"kingman_queue_slack\":{\"verdict\":\"%s\",\"utilization_rho\":%.5f,\"expected_wait_hours\":%.4f,"
                 "\"wait_inflation_vs_cap\":%.4f,\"throttle_required\":%s,\"recommended_min_servers\":%lld}",
                 over ? "THROTTLE_SLACK_EXCEEDED" : "SLACK_HEALTHY",
@@ -680,7 +686,7 @@ int ecsqm_cmd_release_econ_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_o
         }
     }
 
-    if (!ecsqm_buf_puts(&tmp_out, "}") || !ecsqm_buf_append(json_out, tmp_out.data, tmp_out.len)) {
+    if (!buf_ok || !ecsqm_buf_puts(&tmp_out, "}") || !ecsqm_buf_append(json_out, tmp_out.data, tmp_out.len)) {
         ecsqm_buf_free(&tmp_out);
         return ECSQM_EXIT_FAIL;
     }

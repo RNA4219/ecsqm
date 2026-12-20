@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define ECSQM_VERSION "0.3.0-c11"
+#define ECSQM_VERSION "0.3.3-c11"
 #define ECSQM_SCHEMA_VERSION "ecsqm.report.v1"
 
 #define ECSQM_EXIT_OK    0
@@ -54,6 +54,14 @@ bool ecsqm_utf8_validate(const char *s, size_t len, bool reject_nul);
 char *ecsqm_read_file_raw(const char *path, size_t *out_len);
 char *ecsqm_read_file_utf8(const char *path, size_t *out_len);
 bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_t len, bool append, bool fsync_disk);
+
+typedef struct {
+    intptr_t os_handle;
+    char    *lock_path;
+} ecsqm_file_lock_t;
+
+bool ecsqm_file_lock_acquire(ecsqm_file_lock_t *lk, const char *target_path);
+void ecsqm_file_lock_release(ecsqm_file_lock_t *lk);
 
 /* ---------------- Cryptography & Fast Hashing ---------------- */
 
@@ -114,6 +122,14 @@ bool                ecsqm_json_get_int(const ecsqm_json_t *obj, const char *key,
 bool                ecsqm_json_get_num(const ecsqm_json_t *obj, const char *key, double *out_val);
 bool                ecsqm_json_get_bool_strict(const ecsqm_json_t *obj, const char *key, bool *out_val);
 bool                ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t *out, bool strict_no_floats);
+int                 ecsqm_wal_try_replay_disk(
+    const char *disk_path,
+    const char *idem_key,
+    const char *actor_id,
+    const ecsqm_json_t *mutations,
+    const ecsqm_json_t *read_versions,
+    ecsqm_buf_t *receipt_out
+);
 
 /* ---------------- Stage 0: Strict Rational Metrics & Public Contracts ---------------- */
 

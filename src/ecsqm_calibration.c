@@ -81,13 +81,19 @@ static double student_t_two_sided_crit(double alpha, size_t df) {
 static bool canonical_model_family(const ecsqm_json_t *v, char out_stem[64]) {
     if (!v || v->kind != ECSQM_JSON_STR || !v->u.s.ptr || strlen(v->u.s.ptr) != v->u.s.len) return false;
     const char *s = v->u.s.ptr;
-    while (*s && isspace((unsigned char)*s)) s++;
-    const char *slash = strrchr(s, '/');
-    if (slash && slash[1]) s = slash + 1;
+    const char *end = s + v->u.s.len;
+    while (s < end && isspace((unsigned char)*s)) s++;
+    while (end > s && (isspace((unsigned char)end[-1]) || end[-1] == '/')) end--;
+    for (const char *p = end; p > s; --p) {
+        if (p[-1] == '/') {
+            s = p;
+            break;
+        }
+    }
 
     char clean[64];
     size_t w = 0;
-    for (; *s && w + 1 < sizeof(clean); ++s) {
+    for (; s < end && w + 1 < sizeof(clean); ++s) {
         unsigned char c = (unsigned char)*s;
         if (isalnum(c)) clean[w++] = (char)ascii_lc_u8(c);
     }
@@ -95,12 +101,10 @@ static bool canonical_model_family(const ecsqm_json_t *v, char out_stem[64]) {
     if (w == 0) return false;
 
     static const char *const KNOWN_FAMILIES[] = {
-        "gpt", "chatgpt", "o1", "o3", "o4",
-        "claude", "anthropic",
-        "gemini", "gemma",
-        "qwen", "llama", "deepseek", "mistral", "mixtral", "commandr", "phi", "yi"
+        "qwen", "llama", "deepseek", "mistral", "commandr", "phi", "yi"
     };
-    if (strncmp(clean, "gpt", 3) == 0 || strncmp(clean, "chatgpt", 7) == 0) {
+    if (strncmp(clean, "gpt", 3) == 0 || strncmp(clean, "chatgpt", 7) == 0 || strncmp(clean, "openai", 6) == 0 ||
+        strncmp(clean, "o1", 2) == 0 || strncmp(clean, "o3", 2) == 0 || strncmp(clean, "o4", 2) == 0) {
         snprintf(out_stem, 64, "openai_gpt");
         return true;
     }
@@ -108,8 +112,12 @@ static bool canonical_model_family(const ecsqm_json_t *v, char out_stem[64]) {
         snprintf(out_stem, 64, "anthropic_claude");
         return true;
     }
-    if (strncmp(clean, "gemini", 6) == 0) {
+    if (strncmp(clean, "gemini", 6) == 0 || strncmp(clean, "gemma", 5) == 0 || strncmp(clean, "google", 6) == 0) {
         snprintf(out_stem, 64, "google_gemini");
+        return true;
+    }
+    if (strncmp(clean, "mistral", 7) == 0 || strncmp(clean, "mixtral", 7) == 0) {
+        snprintf(out_stem, 64, "mistral");
         return true;
     }
     for (size_t i = 0; i < sizeof(KNOWN_FAMILIES) / sizeof(KNOWN_FAMILIES[0]); ++i) {
@@ -164,8 +172,8 @@ int ecsqm_cmd_calibrate_judge_json(const ecsqm_json_t *payload, ecsqm_buf_t *jso
     }
 
     double alpha = 0.05;
-    if (ecsqm_json_get(payload, "alpha") && (!ecsqm_json_get_num(payload, "alpha", &alpha) || !isfinite(alpha) || alpha <= 0.0 || alpha >= 1.0)) {
-        if (err_buf) snprintf(err_buf, err_cap, "alpha must be finite in (0, 1)");
+    if (ecsqm_json_get(payload, "alpha") && (!ecsqm_json_get_num(payload, "alpha", &alpha) || !isfinite(alpha) || alpha < 1e-12 || alpha >= 1.0)) {
+        if (err_buf) snprintf(err_buf, err_cap, "alpha must be finite in [1e-12, 1)");
         return ECSQM_EXIT_USAGE;
     }
     bool power_tuning = true;
@@ -682,8 +690,8 @@ int ecsqm_cmd_three_arm_gate_json(const ecsqm_json_t *payload, ecsqm_buf_t *json
         return ECSQM_EXIT_USAGE;
     }
     if (ecsqm_json_get(payload, "alpha") &&
-        (!ecsqm_json_get_num(payload, "alpha", &alpha) || !isfinite(alpha) || alpha <= 0.0 || alpha >= 1.0)) {
-        if (err_buf) snprintf(err_buf, err_cap, "alpha must be finite in (0.0, 1.0)");
+        (!ecsqm_json_get_num(payload, "alpha", &alpha) || !isfinite(alpha) || alpha < 1e-12 || alpha >= 1.0)) {
+        if (err_buf) snprintf(err_buf, err_cap, "alpha must be finite in [1e-12, 1.0)");
         return ECSQM_EXIT_USAGE;
     }
 

@@ -15,8 +15,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
-#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,6 +242,105 @@ static char *jp_parse_raw_string(json_parser_t *p, size_t *out_len) {
 
 static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth);
 
+static bool parse_json_double_c_locale(const char *s, size_t nlen, bool has_nonzero, double *out_d) {
+    static const double P10[23] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    };
+    size_t i = 0;
+    bool neg = false;
+    if (i < nlen && s[i] == '-') { neg = true; i++; }
+
+    uint64_t mant = 0;
+    int sig_digits = 0;
+    int64_t exp10 = 0;
+    bool seen_dot = false;
+    bool round_half = false;
+    bool sticky = false;
+
+    while (i < nlen && (isdigit((unsigned char)s[i]) || s[i] == '.')) {
+        if (s[i] == '.') {
+            seen_dot = true;
+            i++;
+            continue;
+        }
+        int d = s[i] - '0';
+        i++;
+        if (mant == 0ULL && d == 0) {
+            if (seen_dot) exp10--;
+            continue;
+        }
+        if (sig_digits < 19) {
+            mant = mant * 10ULL + (uint64_t)d;
+            sig_digits++;
+            if (seen_dot) exp10--;
+        } else {
+            if (!seen_dot) exp10++;
+            if (sig_digits == 19) {
+                round_half = (d >= 5);
+                if (d > 5) sticky = true;
+                sig_digits++;
+            } else if (d != 0) {
+                sticky = true;
+            }
+        }
+    }
+    if (round_half && (sticky || (mant & 1ULL) != 0ULL)) {
+        mant++;
+        if (mant == 10000000000000000000ULL) {
+            mant = 1000000000000000000ULL;
+            exp10++;
+        }
+    }
+    if (i < nlen && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        bool eneg = false;
+        if (i < nlen && (s[i] == '+' || s[i] == '-')) {
+            eneg = (s[i] == '-');
+            i++;
+        }
+        int64_t eval = 0;
+        while (i < nlen && isdigit((unsigned char)s[i])) {
+            if (eval < 1000000) eval = eval * 10 + (s[i] - '0');
+            i++;
+        }
+        exp10 += eneg ? -eval : eval;
+    }
+    if (i != nlen) return false;
+    if (mant == 0ULL) {
+        if (has_nonzero) return false;
+        *out_d = neg ? -0.0 : 0.0;
+        return true;
+    }
+    if (exp10 > 309 || exp10 < -345) return false;
+
+    if (mant < (1ULL << 53) && exp10 >= -22 && exp10 <= 22) {
+        double v = (exp10 >= 0) ? ((double)mant * P10[exp10]) : ((double)mant / P10[-exp10]);
+        if (!isfinite(v) || v == 0.0) return false;
+        *out_d = neg ? -v : v;
+        return true;
+    }
+
+    long double ld = (long double)mant;
+    while (exp10 >= 16) {
+        ld *= 1e16L;
+        exp10 -= 16;
+        if (!isfinite((double)ld) && sizeof(long double) == sizeof(double)) return false;
+    }
+    if (exp10 > 0) ld *= (long double)P10[exp10];
+    while (exp10 <= -16) {
+        ld /= 1e16L;
+        exp10 += 16;
+        if (ld == 0.0L) return false;
+    }
+    if (exp10 < 0) ld /= (long double)P10[-exp10];
+
+    double d = (double)ld;
+    if (!isfinite(d) || d == HUGE_VAL || d == -HUGE_VAL || d == 0.0) return false;
+    *out_d = neg ? -d : d;
+    return true;
+}
+
 static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
     size_t start = p->pos;
     if (p->src[p->pos] == '-') p->pos++;
@@ -313,19 +412,8 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
             jp_set_err(p, "NON_INTEGER_NUMBER_OR_CONSTANT rejected by strict rational contract");
             return NULL;
         }
-        /* Locale-safe decimal separator normalization */
-        struct lconv *lc = localeconv();
-        char dec_pt = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
-        if (dec_pt != '.') {
-            for (size_t i = 0; i < nlen; ++i) {
-                if (tmp[i] == '.') tmp[i] = dec_pt;
-            }
-        }
-        errno = 0;
-        char *endp = NULL;
-        double d = strtod(tmp, &endp);
-        bool underflow_to_zero = (has_nonzero && d == 0.0 && errno == ERANGE);
-        if (!isfinite(d) || d == HUGE_VAL || d == -HUGE_VAL || underflow_to_zero || endp != tmp + nlen) {
+        double d = 0.0;
+        if (!parse_json_double_c_locale(tmp, nlen, has_nonzero, &d)) {
             free(heap_tmp);
             jp_set_err(p, "Out-of-range or non-finite float rejected");
             return NULL;
@@ -913,17 +1001,25 @@ ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content) {
         /* Skip leading or interleaved `<think>...</think>` reasoning blocks safely */
         if (raw_content[i] == '<' && ci_match_lit(raw_content + i, total_len - i, "<think>", 7)) {
             i += 7;
-            /* Advance past the OUTERMOST closing `</think>` before resuming JSON scan;
-             * if `<think>` is never closed (truncated reasoning), fail closed (return NULL)!
-             */
-            size_t last_close = SIZE_MAX;
+            int td = 1;
+            size_t close_end = SIZE_MAX;
             for (size_t k = i; k < total_len; ++k) {
-                if (raw_content[k] == '<' && ci_match_lit(raw_content + k, total_len - k, "</think>", 8)) {
-                    last_close = k + 8;
+                if (raw_content[k] == '<') {
+                    if (ci_match_lit(raw_content + k, total_len - k, "<think>", 7)) {
+                        td++;
+                        k += 6;
+                    } else if (ci_match_lit(raw_content + k, total_len - k, "</think>", 8)) {
+                        td--;
+                        if (td == 0) {
+                            close_end = k + 8;
+                            break;
+                        }
+                        k += 7;
+                    }
                 }
             }
-            if (last_close == SIZE_MAX) return NULL;
-            i = last_close;
+            if (close_end == SIZE_MAX) return NULL;
+            i = close_end;
             continue;
         }
 
@@ -941,8 +1037,8 @@ ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content) {
                 i += consumed;
                 continue;
             }
-            /* Advance in O(N) past the failed span so 1 MiB of '{' never runs O(N^2) */
-            i += (jp.pos > 1) ? jp.pos : 1;
+            /* Step past failed '{' without skipping subsequent embedded '{' objects in prose */
+            i += 1;
             continue;
         }
         i++;

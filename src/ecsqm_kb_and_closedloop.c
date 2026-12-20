@@ -107,15 +107,29 @@ typedef struct {
 
 typedef struct {
     uint64_t hash;
+    char    *term;
     uint32_t df;
     int32_t  head;
 } kb_term_slot_t;
+
+typedef struct {
+    uint64_t hash;
+    char    *str;
+} kb_raw_tok_t;
 
 typedef struct {
     kb_term_slot_t *slots;
     size_t          cap;
     size_t          count;
 } kb_term_tab_t;
+
+static char *kb_strndup(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) return NULL;
+    if (n > 0) memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
 
 static bool kb_tab_init(kb_term_tab_t *t, size_t pow2_cap) {
     t->slots = (kb_term_slot_t *)calloc(pow2_cap, sizeof(kb_term_slot_t));
@@ -126,6 +140,9 @@ static bool kb_tab_init(kb_term_tab_t *t, size_t pow2_cap) {
 }
 
 static void kb_tab_free(kb_term_tab_t *t) {
+    if (t->slots) {
+        for (size_t i = 0; i < t->cap; ++i) free(t->slots[i].term);
+    }
     free(t->slots);
     t->slots = NULL;
     t->cap = 0;
@@ -150,8 +167,8 @@ static bool kb_tab_grow(kb_term_tab_t *t) {
     return true;
 }
 
-static size_t kb_find_term_slot(kb_term_tab_t *t, uint64_t h, bool create) {
-    if (!t->slots || t->cap == 0) return SIZE_MAX;
+static size_t kb_find_term_slot(kb_term_tab_t *t, uint64_t h, const char *term_s, bool create) {
+    if (!t->slots || t->cap == 0 || !term_s) return SIZE_MAX;
     if (create && (t->count + 1) * 10 > t->cap * 6) {
         if (!kb_tab_grow(t)) return SIZE_MAX;
     }
@@ -159,71 +176,91 @@ static size_t kb_find_term_slot(kb_term_tab_t *t, uint64_t h, bool create) {
     size_t mask = t->cap - 1;
     size_t idx = (size_t)(h & mask);
     while (t->slots[idx].hash != 0) {
-        if (t->slots[idx].hash == h) return idx;
+        if (t->slots[idx].hash == h && t->slots[idx].term && strcmp(t->slots[idx].term, term_s) == 0) {
+            return idx;
+        }
         idx = (idx + 1) & mask;
     }
     if (!create) return SIZE_MAX;
+    char *dup = kb_strndup(term_s, strlen(term_s));
+    if (!dup) return SIZE_MAX;
     t->slots[idx].hash = h;
+    t->slots[idx].term = dup;
     t->slots[idx].df = 0;
     t->slots[idx].head = -1;
     t->count++;
     return idx;
 }
 
-static bool push_u64_tok(uint64_t **arr, size_t *n, size_t *cap, uint64_t h) {
+static void free_raw_toks(kb_raw_tok_t *arr, size_t n) {
+    if (!arr) return;
+    for (size_t i = 0; i < n; ++i) free(arr[i].str);
+    free(arr);
+}
+
+static bool push_raw_tok(kb_raw_tok_t **arr, size_t *n, size_t *cap, const char *s, size_t len) {
+    uint64_t h = ecsqm_fnv1a64(s, len);
     if (h == 0) h = 1; /* Reserve 0 strictly as empty-slot sentinel */
     if (*n == *cap) {
-        if (*cap > SIZE_MAX / (2 * sizeof(uint64_t))) return false;
+        if (*cap > SIZE_MAX / (2 * sizeof(kb_raw_tok_t))) return false;
         size_t nc = (*cap) * 2;
-        uint64_t *na = (uint64_t *)realloc(*arr, nc * sizeof(uint64_t));
+        kb_raw_tok_t *na = (kb_raw_tok_t *)realloc(*arr, nc * sizeof(kb_raw_tok_t));
         if (!na) return false;
         *arr = na;
         *cap = nc;
     }
-    (*arr)[(*n)++] = h;
+    char *dup = kb_strndup(s, len);
+    if (!dup) return false;
+    (*arr)[*n].hash = h;
+    (*arr)[*n].str = dup;
+    (*n)++;
     return true;
 }
 
-static int cmp_u64_asc(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x < y) ? -1 : (x > y ? 1 : 0);
+static int cmp_raw_tok_asc(const void *a, const void *b) {
+    const kb_raw_tok_t *x = (const kb_raw_tok_t *)a;
+    const kb_raw_tok_t *y = (const kb_raw_tok_t *)b;
+    if (x->hash != y->hash) return (x->hash < y->hash) ? -1 : 1;
+    return strcmp(x->str, y->str);
 }
 
-/* Linear O(N) hybrid ASCII word/subword + UTF-8 CJK 1-gram & 2-gram 64-bit tokenizer */
-static bool kb_tokenize_hybrid_alloc(const char *s, uint64_t **out_arr, size_t *out_n) {
+/* Linear O(N) hybrid ASCII word/subword + UTF-8 CJK 1-gram & 2-gram collision-free tokenizer */
+static bool kb_tokenize_hybrid_alloc(const char *s, kb_raw_tok_t **out_arr, size_t *out_n) {
     *out_arr = NULL;
     *out_n = 0;
     if (!s || !*s) return true;
     size_t slen = strlen(s);
     size_t cap = 256, n = 0;
-    uint64_t *arr = (uint64_t *)malloc(cap * sizeof(uint64_t));
+    kb_raw_tok_t *arr = (kb_raw_tok_t *)malloc(cap * sizeof(kb_raw_tok_t));
     if (!arr) return false;
 
     const unsigned char *p = (const unsigned char *)s;
     const unsigned char *end = p + slen;
-    uint64_t prev_cjk = 0;
+    const unsigned char *prev_cjk_ptr = NULL;
+    size_t prev_cjk_len = 0;
 
     while (p < end) {
         if (*p < 128U) {
-            prev_cjk = 0;
+            prev_cjk_ptr = NULL;
+            prev_cjk_len = 0;
             if (isalnum(*p)) {
                 ecsqm_buf_t word;
                 ecsqm_buf_init(&word);
                 while (p < end && *p < 128U && (isalnum(*p) || *p == '_' || *p == '-')) {
                     char lc = (char)ascii_lc(*p);
-                    if (!ecsqm_buf_append(&word, &lc, 1)) { ecsqm_buf_free(&word); free(arr); return false; }
+                    if (!ecsqm_buf_append(&word, &lc, 1)) { ecsqm_buf_free(&word); free_raw_toks(arr, n); return false; }
                     p++;
                 }
-                if (!push_u64_tok(&arr, &n, &cap, ecsqm_fnv1a64(word.data, word.len))) {
-                    ecsqm_buf_free(&word); free(arr); return false;
+                if (!push_raw_tok(&arr, &n, &cap, word.data ? word.data : "", word.len)) {
+                    ecsqm_buf_free(&word); free_raw_toks(arr, n); return false;
                 }
                 if (word.data && (strchr(word.data, '-') || strchr(word.data, '_'))) {
                     size_t st = 0;
                     for (size_t k = 0; k <= word.len; ++k) {
                         if (k == word.len || word.data[k] == '-' || word.data[k] == '_') {
                             if (k - st >= 3) {
-                                if (!push_u64_tok(&arr, &n, &cap, ecsqm_fnv1a64(word.data + st, k - st))) {
-                                    ecsqm_buf_free(&word); free(arr); return false;
+                                if (!push_raw_tok(&arr, &n, &cap, word.data + st, k - st)) {
+                                    ecsqm_buf_free(&word); free_raw_toks(arr, n); return false;
                                 }
                             }
                             st = k + 1;
@@ -241,13 +278,15 @@ static bool kb_tokenize_hybrid_alloc(const char *s, uint64_t **out_arr, size_t *
             else if ((*p & 0xF8U) == 0xF0U) clen = 4;
             size_t rem = (size_t)(end - p);
             if (clen > rem) clen = rem;
-            uint64_t ch_h = ecsqm_fnv1a64(p, clen);
-            if (!push_u64_tok(&arr, &n, &cap, ch_h)) { free(arr); return false; }
-            if (prev_cjk != 0) {
-                uint64_t bg[2] = { prev_cjk, ch_h };
-                if (!push_u64_tok(&arr, &n, &cap, ecsqm_fnv1a64(bg, sizeof(bg)))) { free(arr); return false; }
+            if (!push_raw_tok(&arr, &n, &cap, (const char *)p, clen)) { free_raw_toks(arr, n); return false; }
+            if (prev_cjk_ptr != NULL && prev_cjk_len + clen < 16) {
+                char bg[16];
+                memcpy(bg, prev_cjk_ptr, prev_cjk_len);
+                memcpy(bg + prev_cjk_len, p, clen);
+                if (!push_raw_tok(&arr, &n, &cap, bg, prev_cjk_len + clen)) { free_raw_toks(arr, n); return false; }
             }
-            prev_cjk = ch_h;
+            prev_cjk_ptr = p;
+            prev_cjk_len = clen;
             p += clen;
         }
     }
@@ -329,38 +368,52 @@ static bool pack_sankai_floor(const char *md, const char *skill_id, int budget, 
                             sub_ci_in_slice(p, l, "verify") || sub_ci_in_slice(p, l, "acceptance") ||
                             sub_ci_in_slice(p, l, "criteria"));
 
+            bool step_ok = true;
             if (is_proh) {
-                if (np > 0) ecsqm_buf_puts(&prohibs, ",");
-                ecsqm_buf_append_json_str(&prohibs, line_buf.data);
+                if (np > 0 && !ecsqm_buf_puts(&prohibs, ",")) step_ok = false;
+                if (step_ok && !ecsqm_buf_append_json_str(&prohibs, line_buf.data)) step_ok = false;
                 np++;
             }
-            if (is_acc) {
-                if (na > 0) ecsqm_buf_puts(&accepts, ",");
-                ecsqm_buf_append_json_str(&accepts, line_buf.data);
+            if (step_ok && is_acc) {
+                if (na > 0 && !ecsqm_buf_puts(&accepts, ",")) step_ok = false;
+                if (step_ok && !ecsqm_buf_append_json_str(&accepts, line_buf.data)) step_ok = false;
                 na++;
             }
-            if (is_proh || is_acc) {
-                ecsqm_buf_append(&packed, p, l);
-                ecsqm_buf_puts(&packed, "\n");
-            } else {
-                ecsqm_buf_append(&body, p, l);
-                ecsqm_buf_puts(&body, "\n");
+            if (step_ok) {
+                if (is_proh || is_acc) {
+                    step_ok = ecsqm_buf_append(&packed, p, l) && ecsqm_buf_puts(&packed, "\n");
+                } else {
+                    step_ok = ecsqm_buf_append(&body, p, l) && ecsqm_buf_puts(&body, "\n");
+                }
+            }
+            if (!step_ok) {
+                ecsqm_buf_free(&prohibs); ecsqm_buf_free(&accepts);
+                ecsqm_buf_free(&body); ecsqm_buf_free(&packed); ecsqm_buf_free(&line_buf);
+                return false;
             }
         }
         if (!nl) break;
         p = nl + 1;
     }
-    ecsqm_buf_puts(&prohibs, "]");
-    ecsqm_buf_puts(&accepts, "]");
+    bool close_ok = ecsqm_buf_puts(&prohibs, "]") && ecsqm_buf_puts(&accepts, "]");
     ecsqm_buf_free(&line_buf);
+    if (!close_ok) {
+        ecsqm_buf_free(&prohibs); ecsqm_buf_free(&accepts);
+        ecsqm_buf_free(&body); ecsqm_buf_free(&packed);
+        return false;
+    }
 
-    size_t bud = (budget > 32) ? (size_t)budget : 32U;
+    size_t bud = (budget > 0) ? (size_t)budget : 0U;
     if (bud > 10000000U) bud = 10000000U;
     size_t max_bytes = bud * 3U;
     if (packed.len < max_bytes && body.len > 0) {
         size_t rem = max_bytes - packed.len;
         size_t safe_rem = utf8_safe_prefix_len(body.data, body.len, rem);
-        if (safe_rem > 0) ecsqm_buf_append(&packed, body.data, safe_rem);
+        if (safe_rem > 0 && !ecsqm_buf_append(&packed, body.data, safe_rem)) {
+            ecsqm_buf_free(&prohibs); ecsqm_buf_free(&accepts);
+            ecsqm_buf_free(&body); ecsqm_buf_free(&packed);
+            return false;
+        }
     }
 
     char sha[65];
@@ -401,10 +454,8 @@ typedef struct {
     double         avgdl;
 } kb_compiled_index_t;
 
-static kb_compiled_index_t g_kb_cache = {0};
-
-static void kb_cache_clear(kb_compiled_index_t *c) {
-    if (!c->ready) return;
+static void kb_index_free(kb_compiled_index_t *c) {
+    if (!c) return;
     kb_tab_free(&c->term_tab);
     free(c->postings);
     free(c->doc_lens);
@@ -494,164 +545,128 @@ int ecsqm_cmd_kb_portfolio_json(
         return ECSQM_EXIT_USAGE;
     }
 
-    char ehash[65], rhash[65];
-    ecsqm_sha256_hex(eraw, elen, ehash);
-    ecsqm_sha256_hex(rraw, rlen, rhash);
+    kb_compiled_index_t kb_idx;
+    memset(&kb_idx, 0, sizeof(kb_idx));
 
-    if (!g_kb_cache.ready || g_kb_cache.elen != elen || g_kb_cache.rlen != rlen ||
-        strcmp(g_kb_cache.ehash, ehash) != 0 || strcmp(g_kb_cache.rhash, rhash) != 0) {
-        kb_cache_clear(&g_kb_cache);
-
-        ecsqm_json_t **docs = NULL, **rels = NULL;
-        size_t doc_cnt = 0, rel_cnt = 0;
-        if (!parse_strict_jsonl_objs(eraw, elen, &docs, &doc_cnt) ||
-            !parse_strict_jsonl_objs(rraw, rlen, &rels, &rel_cnt) ||
-            doc_cnt == 0 || doc_cnt > (size_t)UINT32_MAX) {
-            for (size_t i = 0; i < doc_cnt; ++i) ecsqm_json_free(docs[i]);
-            for (size_t i = 0; i < rel_cnt; ++i) ecsqm_json_free(rels[i]);
-            free(docs); free(rels); free(eraw); free(rraw); free(smd);
-            if (err_buf) snprintf(err_buf, err_cap, "Malformed JSONL line or empty entries in KB");
-            return ECSQM_EXIT_USAGE;
-        }
-
-        kb_term_tab_t term_tab;
-        if (!kb_tab_init(&term_tab, 16384U)) {
-            for (size_t i = 0; i < doc_cnt; ++i) ecsqm_json_free(docs[i]);
-            for (size_t i = 0; i < rel_cnt; ++i) ecsqm_json_free(rels[i]);
-            free(rels); free(docs); free(eraw); free(rraw); free(smd);
-            return ECSQM_EXIT_FAIL;
-        }
-        kb_posting_t *postings = NULL;
-        size_t post_cnt = 0, post_cap = 0;
-        double *doc_lens = (double *)calloc(doc_cnt, sizeof(double));
-        if (!doc_lens) {
-            kb_tab_free(&term_tab);
-            for (size_t i = 0; i < doc_cnt; ++i) ecsqm_json_free(docs[i]);
-            for (size_t i = 0; i < rel_cnt; ++i) ecsqm_json_free(rels[i]);
-            free(rels); free(docs); free(eraw); free(rraw); free(smd);
-            return ECSQM_EXIT_FAIL;
-        }
-        double total_dl = 0.0;
-
-        for (size_t d = 0; d < doc_cnt; ++d) {
-            ecsqm_buf_t blob;
-            ecsqm_buf_init(&blob);
-            ecsqm_buf_printf(&blob, "%s %s %s %s ",
-                ecsqm_json_get_str(docs[d], "id", ""),
-                ecsqm_json_get_str(docs[d], "name_en", ""),
-                ecsqm_json_get_str(docs[d], "name_ja", ""),
-                ecsqm_json_get_str(docs[d], "definition", ""));
-            const ecsqm_json_t *tps = ecsqm_json_get(docs[d], "target_problems");
-            if (tps && tps->kind == ECSQM_JSON_ARR) {
-                for (size_t k = 0; k < tps->u.arr.count; ++k) {
-                    if (tps->u.arr.items[k]->kind == ECSQM_JSON_STR) {
-                        ecsqm_buf_printf(&blob, "%s ", tps->u.arr.items[k]->u.s.ptr);
-                    }
-                }
-            }
-            uint64_t *tbuf = NULL;
-            size_t nt = 0;
-            bool tok_ok = kb_tokenize_hybrid_alloc(blob.data, &tbuf, &nt);
-            ecsqm_buf_free(&blob);
-            if (!tok_ok) {
-                free(postings); free(doc_lens); kb_tab_free(&term_tab); free(eraw); free(rraw); free(smd);
-                for (size_t i = 0; i < doc_cnt; ++i) ecsqm_json_free(docs[i]);
-                for (size_t i = 0; i < rel_cnt; ++i) ecsqm_json_free(rels[i]);
-                free(rels); free(docs);
-                return ECSQM_EXIT_FAIL;
-            }
-            doc_lens[d] = nt > 0 ? (double)nt : 1.0;
-            total_dl += doc_lens[d];
-
-            if (nt > 1) qsort(tbuf, nt, sizeof(uint64_t), cmp_u64_asc);
-            size_t i = 0;
-            while (i < nt) {
-                uint64_t h = tbuf[i];
-                size_t j = i + 1;
-                while (j < nt && tbuf[j] == h) j++;
-                uint32_t tf = (j - i > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)(j - i);
-                i = j;
-
-                size_t slot = kb_find_term_slot(&term_tab, h, true);
-                if (slot == SIZE_MAX || post_cnt >= (size_t)INT32_MAX - 1) {
-                    free(tbuf); free(postings); free(doc_lens); kb_tab_free(&term_tab); free(eraw); free(rraw); free(smd);
-                    for (size_t k = 0; k < doc_cnt; ++k) ecsqm_json_free(docs[k]);
-                    for (size_t k = 0; k < rel_cnt; ++k) ecsqm_json_free(rels[k]);
-                    free(rels); free(docs);
-                    return ECSQM_EXIT_FAIL;
-                }
-                if (post_cnt == post_cap) {
-                    size_t nc = post_cap ? post_cap * 2 : 16384;
-                    if (nc < post_cap || nc > SIZE_MAX / sizeof(kb_posting_t)) {
-                        free(tbuf); free(postings); free(doc_lens); kb_tab_free(&term_tab); free(eraw); free(rraw); free(smd);
-                        for (size_t k = 0; k < doc_cnt; ++k) ecsqm_json_free(docs[k]);
-                        for (size_t k = 0; k < rel_cnt; ++k) ecsqm_json_free(rels[k]);
-                        free(rels); free(docs);
-                        return ECSQM_EXIT_FAIL;
-                    }
-                    kb_posting_t *np_arr = (kb_posting_t *)realloc(postings, nc * sizeof(kb_posting_t));
-                    if (!np_arr) {
-                        free(tbuf); free(postings); free(doc_lens); kb_tab_free(&term_tab); free(eraw); free(rraw); free(smd);
-                        for (size_t k = 0; k < doc_cnt; ++k) ecsqm_json_free(docs[k]);
-                        for (size_t k = 0; k < rel_cnt; ++k) ecsqm_json_free(rels[k]);
-                        free(rels); free(docs);
-                        return ECSQM_EXIT_FAIL;
-                    }
-                    postings = np_arr;
-                    post_cap = nc;
-                }
-                postings[post_cnt].doc_idx = (uint32_t)d;
-                postings[post_cnt].tf = tf;
-                postings[post_cnt].next = term_tab.slots[slot].head;
-                term_tab.slots[slot].head = (int32_t)post_cnt;
-                term_tab.slots[slot].df++;
-                post_cnt++;
-            }
-            free(tbuf);
-        }
-
-        g_kb_cache.ready    = true;
-        g_kb_cache.elen     = elen;
-        g_kb_cache.rlen     = rlen;
-        memcpy(g_kb_cache.ehash, ehash, 65);
-        memcpy(g_kb_cache.rhash, rhash, 65);
-        g_kb_cache.docs     = docs;
-        g_kb_cache.doc_cnt  = doc_cnt;
-        g_kb_cache.rels     = rels;
-        g_kb_cache.rel_cnt  = rel_cnt;
-        g_kb_cache.term_tab = term_tab;
-        g_kb_cache.postings = postings;
-        g_kb_cache.post_cnt = post_cnt;
-        g_kb_cache.doc_lens = doc_lens;
-        g_kb_cache.avgdl    = total_dl / (double)doc_cnt;
+    ecsqm_json_t **docs = NULL, **rels = NULL;
+    size_t doc_cnt = 0, rel_cnt = 0;
+    if (!parse_strict_jsonl_objs(eraw, elen, &docs, &doc_cnt) ||
+        !parse_strict_jsonl_objs(rraw, rlen, &rels, &rel_cnt) ||
+        doc_cnt == 0 || doc_cnt > (size_t)UINT32_MAX) {
+        for (size_t i = 0; i < doc_cnt; ++i) ecsqm_json_free(docs[i]);
+        for (size_t i = 0; i < rel_cnt; ++i) ecsqm_json_free(rels[i]);
+        free(docs); free(rels); free(eraw); free(rraw); free(smd);
+        if (err_buf) snprintf(err_buf, err_cap, "Malformed JSONL line or empty entries in KB");
+        return ECSQM_EXIT_USAGE;
     }
     free(eraw);
     free(rraw);
 
-    ecsqm_json_t **docs     = g_kb_cache.docs;
-    size_t doc_cnt          = g_kb_cache.doc_cnt;
-    ecsqm_json_t **rels     = g_kb_cache.rels;
-    size_t rel_cnt          = g_kb_cache.rel_cnt;
-    kb_term_tab_t *term_tab = &g_kb_cache.term_tab;
-    kb_posting_t *postings  = g_kb_cache.postings;
-    double *doc_lens        = g_kb_cache.doc_lens;
-    double avgdl            = g_kb_cache.avgdl;
-    double *scores = (double *)calloc(doc_cnt, sizeof(double));
-    uint64_t *qtoks = NULL;
-    size_t nq = 0;
-    if (!scores || !kb_tokenize_hybrid_alloc(problem, &qtoks, &nq)) {
-        free(scores); free(qtoks); free(smd);
+    kb_idx.docs = docs;
+    kb_idx.doc_cnt = doc_cnt;
+    kb_idx.rels = rels;
+    kb_idx.rel_cnt = rel_cnt;
+    if (!kb_tab_init(&kb_idx.term_tab, 16384U)) {
+        kb_index_free(&kb_idx); free(smd);
         return ECSQM_EXIT_FAIL;
     }
-    if (nq > 1) qsort(qtoks, nq, sizeof(uint64_t), cmp_u64_asc);
+    kb_idx.doc_lens = (double *)calloc(doc_cnt, sizeof(double));
+    if (!kb_idx.doc_lens) {
+        kb_index_free(&kb_idx); free(smd);
+        return ECSQM_EXIT_FAIL;
+    }
+    size_t post_cap = 0;
+    double total_dl = 0.0;
+
+    for (size_t d = 0; d < doc_cnt; ++d) {
+        ecsqm_buf_t blob;
+        ecsqm_buf_init(&blob);
+        bool bok = ecsqm_buf_printf(&blob, "%s %s %s %s ",
+            ecsqm_json_get_str(docs[d], "id", ""),
+            ecsqm_json_get_str(docs[d], "name_en", ""),
+            ecsqm_json_get_str(docs[d], "name_ja", ""),
+            ecsqm_json_get_str(docs[d], "definition", ""));
+        const ecsqm_json_t *tps = ecsqm_json_get(docs[d], "target_problems");
+        if (bok && tps && tps->kind == ECSQM_JSON_ARR) {
+            for (size_t k = 0; k < tps->u.arr.count && bok; ++k) {
+                if (tps->u.arr.items[k]->kind == ECSQM_JSON_STR) {
+                    bok = ecsqm_buf_printf(&blob, "%s ", tps->u.arr.items[k]->u.s.ptr);
+                }
+            }
+        }
+        kb_raw_tok_t *tbuf = NULL;
+        size_t nt = 0;
+        bool tok_ok = bok && kb_tokenize_hybrid_alloc(blob.data ? blob.data : "", &tbuf, &nt);
+        ecsqm_buf_free(&blob);
+        if (!tok_ok) {
+            free_raw_toks(tbuf, nt);
+            kb_index_free(&kb_idx); free(smd);
+            return ECSQM_EXIT_FAIL;
+        }
+        kb_idx.doc_lens[d] = nt > 0 ? (double)nt : 1.0;
+        total_dl += kb_idx.doc_lens[d];
+
+        if (nt > 1) qsort(tbuf, nt, sizeof(kb_raw_tok_t), cmp_raw_tok_asc);
+        size_t i = 0;
+        while (i < nt) {
+            uint64_t h = tbuf[i].hash;
+            const char *ts = tbuf[i].str;
+            size_t j = i + 1;
+            while (j < nt && tbuf[j].hash == h && strcmp(tbuf[j].str, ts) == 0) j++;
+            uint32_t tf = (j - i > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)(j - i);
+            i = j;
+
+            size_t slot = kb_find_term_slot(&kb_idx.term_tab, h, ts, true);
+            if (slot == SIZE_MAX || kb_idx.post_cnt >= (size_t)INT32_MAX - 1) {
+                free_raw_toks(tbuf, nt); kb_index_free(&kb_idx); free(smd);
+                return ECSQM_EXIT_FAIL;
+            }
+            if (kb_idx.post_cnt == post_cap) {
+                size_t nc = post_cap ? post_cap * 2 : 16384;
+                if (nc < post_cap || nc > SIZE_MAX / sizeof(kb_posting_t)) {
+                    free_raw_toks(tbuf, nt); kb_index_free(&kb_idx); free(smd);
+                    return ECSQM_EXIT_FAIL;
+                }
+                kb_posting_t *np_arr = (kb_posting_t *)realloc(kb_idx.postings, nc * sizeof(kb_posting_t));
+                if (!np_arr) {
+                    free_raw_toks(tbuf, nt); kb_index_free(&kb_idx); free(smd);
+                    return ECSQM_EXIT_FAIL;
+                }
+                kb_idx.postings = np_arr;
+                post_cap = nc;
+            }
+            kb_idx.postings[kb_idx.post_cnt].doc_idx = (uint32_t)d;
+            kb_idx.postings[kb_idx.post_cnt].tf = tf;
+            kb_idx.postings[kb_idx.post_cnt].next = kb_idx.term_tab.slots[slot].head;
+            kb_idx.term_tab.slots[slot].head = (int32_t)kb_idx.post_cnt;
+            kb_idx.term_tab.slots[slot].df++;
+            kb_idx.post_cnt++;
+        }
+        free_raw_toks(tbuf, nt);
+    }
+    kb_idx.avgdl = total_dl / (double)doc_cnt;
+
+    kb_term_tab_t *term_tab = &kb_idx.term_tab;
+    kb_posting_t *postings  = kb_idx.postings;
+    double *doc_lens        = kb_idx.doc_lens;
+    double avgdl            = kb_idx.avgdl;
+    double *scores = (double *)calloc(doc_cnt, sizeof(double));
+    kb_raw_tok_t *qtoks = NULL;
+    size_t nq = 0;
+    if (!scores || !kb_tokenize_hybrid_alloc(problem, &qtoks, &nq)) {
+        free(scores); free_raw_toks(qtoks, nq); kb_index_free(&kb_idx); free(smd);
+        return ECSQM_EXIT_FAIL;
+    }
+    if (nq > 1) qsort(qtoks, nq, sizeof(kb_raw_tok_t), cmp_raw_tok_asc);
 
     for (size_t i = 0; i < nq; ) {
-        uint64_t h = qtoks[i];
+        uint64_t h = qtoks[i].hash;
+        const char *ts = qtoks[i].str;
         size_t j = i + 1;
-        while (j < nq && qtoks[j] == h) j++;
+        while (j < nq && qtoks[j].hash == h && strcmp(qtoks[j].str, ts) == 0) j++;
         i = j;
 
-        size_t slot = kb_find_term_slot(term_tab, h, false);
+        size_t slot = kb_find_term_slot(term_tab, h, ts, false);
         if (slot == SIZE_MAX) continue;
         double df = (double)term_tab->slots[slot].df;
         double idf = log(1.0 + (((double)doc_cnt - df + 0.5) / (df + 0.5)));
@@ -662,12 +677,12 @@ int ecsqm_cmd_kb_portfolio_json(
             scores[di] += idf * ((tf * 2.5) / (tf + kd));
         }
     }
-    free(qtoks);
+    free_raw_toks(qtoks, nq);
 
     scored_doc_t *core_list = (scored_doc_t *)malloc(doc_cnt * sizeof(scored_doc_t));
     scored_doc_t *xfer_list = (scored_doc_t *)malloc(doc_cnt * sizeof(scored_doc_t));
     if (!core_list || !xfer_list) {
-        free(scores); free(core_list); free(xfer_list); free(smd);
+        free(scores); free(core_list); free(xfer_list); kb_index_free(&kb_idx); free(smd);
         return ECSQM_EXIT_FAIL;
     }
     size_t n_core = 0, n_xfer = 0;
@@ -704,32 +719,34 @@ int ecsqm_cmd_kb_portfolio_json(
 
     ecsqm_buf_t tmp;
     ecsqm_buf_init(&tmp);
-    ecsqm_buf_puts(&tmp, "{\"portfolio\":{\"core_qa_techniques\":[");
-    for (size_t i = 0; i < take_c; ++i) {
-        if (i > 0) ecsqm_buf_puts(&tmp, ",");
+    bool tok = ecsqm_buf_puts(&tmp, "{\"portfolio\":{\"core_qa_techniques\":[");
+    for (size_t i = 0; i < take_c && tok; ++i) {
+        if (i > 0) tok = tok && ecsqm_buf_puts(&tmp, ",");
         ecsqm_json_t *d = docs[core_list[i].doc_idx];
-        ecsqm_buf_puts(&tmp, "{\"id\":");
-        ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "id", ""));
-        ecsqm_buf_puts(&tmp, ",\"name_en\":");
-        ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "name_en", ""));
-        ecsqm_buf_printf(&tmp, ",\"score\":%.4f}", core_list[i].score);
+        tok = tok &&
+              ecsqm_buf_puts(&tmp, "{\"id\":") &&
+              ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "id", "")) &&
+              ecsqm_buf_puts(&tmp, ",\"name_en\":") &&
+              ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "name_en", "")) &&
+              ecsqm_buf_printf(&tmp, ",\"score\":%.4f}", core_list[i].score);
     }
-    ecsqm_buf_puts(&tmp, "],\"transferable_and_adjacent_levers\":[");
-    for (size_t i = 0; i < take_x; ++i) {
-        if (i > 0) ecsqm_buf_puts(&tmp, ",");
+    tok = tok && ecsqm_buf_puts(&tmp, "],\"transferable_and_adjacent_levers\":[");
+    for (size_t i = 0; i < take_x && tok; ++i) {
+        if (i > 0) tok = tok && ecsqm_buf_puts(&tmp, ",");
         ecsqm_json_t *d = docs[xfer_list[i].doc_idx];
-        ecsqm_buf_puts(&tmp, "{\"id\":");
-        ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "id", ""));
-        ecsqm_buf_puts(&tmp, ",\"name_en\":");
-        ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "name_en", ""));
-        ecsqm_buf_printf(&tmp, ",\"score\":%.4f}", xfer_list[i].score);
+        tok = tok &&
+              ecsqm_buf_puts(&tmp, "{\"id\":") &&
+              ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "id", "")) &&
+              ecsqm_buf_puts(&tmp, ",\"name_en\":") &&
+              ecsqm_buf_append_json_str(&tmp, ecsqm_json_get_str(d, "name_en", "")) &&
+              ecsqm_buf_printf(&tmp, ",\"score\":%.4f}", xfer_list[i].score);
     }
-    ecsqm_buf_puts(&tmp, "],\"linked_relations\":[");
+    tok = tok && ecsqm_buf_puts(&tmp, "],\"linked_relations\":[");
 
     /* Two-pass 1-hop relation selection: emit refutes/contradicts edges FIRST so counter-evidence is never truncated */
     size_t rel_emitted = 0;
-    for (int rpass = 0; rpass < 2 && rel_emitted < 16; ++rpass) {
-        for (size_t r = 0; r < rel_cnt && rel_emitted < 16; ++r) {
+    for (int rpass = 0; rpass < 2 && rel_emitted < 16 && tok; ++rpass) {
+        for (size_t r = 0; r < rel_cnt && rel_emitted < 16 && tok; ++r) {
             const char *sid = ecsqm_json_get_str(rels[r], "source_id", "");
             const char *tid = ecsqm_json_get_str(rels[r], "target_id", "");
             if (!*sid || !*tid) continue;
@@ -748,25 +765,23 @@ int ecsqm_cmd_kb_portfolio_json(
                 if (*xid && (strcmp(xid, sid) == 0 || strcmp(xid, tid) == 0)) match = true;
             }
             if (match) {
-                if (rel_emitted > 0) ecsqm_buf_puts(&tmp, ",");
-                ecsqm_json_dump_canonical(rels[r], &tmp, false);
+                if (rel_emitted > 0) tok = tok && ecsqm_buf_puts(&tmp, ",");
+                tok = tok && ecsqm_json_dump_canonical(rels[r], &tmp, false);
                 rel_emitted++;
             }
         }
     }
-    ecsqm_buf_puts(&tmp, "]}");
+    tok = tok && ecsqm_buf_puts(&tmp, "]}");
 
     if (smd) {
-        ecsqm_buf_puts(&tmp, ",\"sankai_bundle\":");
-        if (!pack_sankai_floor(smd, sankai_path, token_budget > 0 ? token_budget : 500, &tmp)) {
-            free(smd); free(scores); free(core_list); free(xfer_list); ecsqm_buf_free(&tmp);
-            return ECSQM_EXIT_FAIL;
-        }
+        tok = tok && ecsqm_buf_puts(&tmp, ",\"sankai_bundle\":") &&
+              pack_sankai_floor(smd, sankai_path, token_budget > 0 ? token_budget : 500, &tmp);
         free(smd);
     }
-    bool ok = ecsqm_buf_puts(&tmp, "}") && ecsqm_buf_append(json_out, tmp.data, tmp.len);
+    bool ok = tok && ecsqm_buf_puts(&tmp, "}") && ecsqm_buf_append(json_out, tmp.data, tmp.len);
     ecsqm_buf_free(&tmp);
     free(scores); free(core_list); free(xfer_list);
+    kb_index_free(&kb_idx);
     return ok ? ECSQM_EXIT_OK : ECSQM_EXIT_FAIL;
 }
 
@@ -822,8 +837,8 @@ int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
     }
     if ((strcmp(ctrl_mode, "not_yet_treated") != 0 && strcmp(ctrl_mode, "never_treated") != 0) ||
         (strcmp(ben_dir, "decrease") != 0 && strcmp(ben_dir, "increase") != 0) ||
-        !isfinite(alpha) || alpha <= 0.0 || alpha >= 0.5) {
-        if (err_buf) snprintf(err_buf, err_cap, "Invalid control_group, beneficial_direction, or alpha");
+        !isfinite(alpha) || alpha < 1e-12 || alpha >= 0.5) {
+        if (err_buf) snprintf(err_buf, err_cap, "Invalid control_group, beneficial_direction, or alpha [1e-12, 0.5)");
         return ECSQM_EXIT_USAGE;
     }
 
@@ -849,9 +864,9 @@ int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
         int64_t per = 0;
         double out_v = 0;
         if (!*uid || !ecsqm_json_get_int(r, "period", &per) ||
-            !ecsqm_json_get_num(r, "outcome", &out_v) || !isfinite(out_v)) {
+            !ecsqm_json_get_num(r, "outcome", &out_v) || !isfinite(out_v) || fabs(out_v) > 1e120) {
             free((void *)u_names); free(u_cohort); free(periods);
-            if (err_buf) snprintf(err_buf, err_cap, "Invalid unit_id, non-int period, or non-finite outcome");
+            if (err_buf) snprintf(err_buf, err_cap, "Invalid unit_id, non-int period, or out-of-range outcome (|y| <= 1e120)");
             return ECSQM_EXIT_USAGE;
         }
         const ecsqm_json_t *gv = ecsqm_json_get(r, "first_treated_period");
@@ -1037,12 +1052,15 @@ int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
                         double v_g_n = vg / (double)ng;
                         double v_c_n = vc / (double)nctrl;
                         double se = sqrt(v_g_n + v_c_n);
-                        /* Welch-Satterthwaite degrees of freedom without downward critical-value slack */
+                        /* Scale-invariant Welch-Satterthwaite degrees of freedom (immune to v^2 overflow at |Y|>=1e78) */
                         size_t cell_df = 1;
-                        if (ng > 1 && nctrl > 1 && (v_g_n + v_c_n) > 1e-24) {
-                            double num = (v_g_n + v_c_n) * (v_g_n + v_c_n);
-                            double den = (v_g_n * v_g_n) / (double)(ng - 1) + (v_c_n * v_c_n) / (double)(nctrl - 1);
-                            if (den > 0.0) {
+                        double vmax = fmax(v_g_n, v_c_n);
+                        if (ng > 1 && nctrl > 1 && vmax > 0.0 && isfinite(vmax)) {
+                            double rg = v_g_n / vmax;
+                            double rc_r = v_c_n / vmax;
+                            double num = (rg + rc_r) * (rg + rc_r);
+                            double den = (rg * rg) / (double)(ng - 1) + (rc_r * rc_r) / (double)(nctrl - 1);
+                            if (den > 0.0 && isfinite(num / den)) {
                                 double ws = floor(num / den);
                                 cell_df = (ws >= 1.0) ? (ws > 120.0 ? 120U : (size_t)ws) : 1U;
                             }
@@ -1175,6 +1193,15 @@ int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
     double *lt = (double *)calloc(np, sizeof(double));
     bool *period_ident = (bool *)calloc(np, sizeof(bool));
     bool bjs_conv = false;
+    double max_abs_y = 1.0;
+    for (size_t u = 0; u < nu; ++u) {
+        if (!eligible[u]) continue;
+        for (size_t ti = 0; ti < np; ++ti) {
+            double ay = fabs(Y[u * np + ti]);
+            if (isfinite(ay) && ay > max_abs_y) max_abs_y = ay;
+        }
+    }
+    double bjs_tol = 1e-10 * max_abs_y;
     if (au && lt && period_ident) {
         for (size_t ti = 0; ti < np; ++ti) {
             for (size_t u = 0; u < nu; ++u) {
@@ -1217,7 +1244,7 @@ int ecsqm_cmd_causal_did_json(const ecsqm_json_t *payload, ecsqm_buf_t *json_out
                     lt[ti] = nl;
                 }
             }
-            if (md < 1e-10) { bjs_conv = true; break; }
+            if (md < bjs_tol) { bjs_conv = true; break; }
         }
     }
     double bjs_sum = 0.0; size_t bjs_n = 0;
@@ -1707,7 +1734,13 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
     const char *verdict = "DRAFT_RECORDED";
     bool holdout_ok = false;
     bool canary_ok  = false;
-    const char *proposer = ecsqm_json_get_str(payload, "proposer_id", "agent-proposer");
+    const ecsqm_json_t *prop_v = ecsqm_json_get(payload, "proposer_id");
+    if (prop_v && (prop_v->kind != ECSQM_JSON_STR || prop_v->u.s.len == 0 || prop_v->u.s.len > 96 ||
+                   !ecsqm_utf8_validate(prop_v->u.s.ptr, prop_v->u.s.len, true))) {
+        if (err_buf) snprintf(err_buf, err_cap, "proposer_id must be a non-empty valid UTF-8 string (<=96 bytes)");
+        return ECSQM_EXIT_USAGE;
+    }
+    const char *proposer = prop_v ? prop_v->u.s.ptr : "agent-proposer";
     char orig_proposer[128];
     snprintf(orig_proposer, sizeof(orig_proposer), "%s", proposer);
     char prev_state_name[32] = "";
@@ -1745,7 +1778,13 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
                 return ECSQM_EXIT_FAIL;
             }
             const char *op = ecsqm_json_get_str(prev_state_doc, "orig_proposer", "");
-            if (*op) snprintf(orig_proposer, sizeof(orig_proposer), "%s", op);
+            if (*op) {
+                if (strlen(op) > 96 || !ecsqm_utf8_validate(op, strlen(op), true)) {
+                    ecsqm_json_free(prev_state_doc);
+                    return ECSQM_EXIT_FAIL;
+                }
+                snprintf(orig_proposer, sizeof(orig_proposer), "%s", op);
+            }
             const char *pst = ecsqm_json_get_str(prev_state_doc, "state", "");
             snprintf(prev_state_name, sizeof(prev_state_name), "%s", pst);
             if (strcmp(pst, "holdout_evaluated") == 0) holdout_ok = true;
@@ -1754,19 +1793,125 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
         ecsqm_json_free(prev_state_doc);
     }
 
-    int64_t expected_rev = disk_rev;
+    int64_t expected_rev = (use_wal && stage_inputs == 0) ? 0 : disk_rev;
     const ecsqm_json_t *rv_in = ecsqm_json_get(payload, "read_versions");
-    if (use_wal) {
-        if (disk_rev > 0 && !rv_in) {
-            if (err_buf) snprintf(err_buf, err_cap, "Advancing an existing WAL proposal requires explicit read_versions");
+    if (use_wal && rv_in) {
+        if (rv_in->kind != ECSQM_JSON_OBJ ||
+            (!ecsqm_json_get_int(rv_in, prop_key, &expected_rev) && !ecsqm_json_get_int(rv_in, pid, &expected_rev))) {
+            if (err_buf) snprintf(err_buf, err_cap, "read_versions must specify integer revision for '%s' or '%s'", prop_key, pid);
             return ECSQM_EXIT_USAGE;
         }
-        if (rv_in) {
-            if (rv_in->kind != ECSQM_JSON_OBJ ||
-                (!ecsqm_json_get_int(rv_in, prop_key, &expected_rev) && !ecsqm_json_get_int(rv_in, pid, &expected_rev))) {
-                if (err_buf) snprintf(err_buf, err_cap, "read_versions must specify integer revision for '%s' or '%s'", prop_key, pid);
-                return ECSQM_EXIT_USAGE;
+    }
+
+    /* Pre-validate stage payload fields & compute deterministic target (cand_state, cand_verdict, cand_rc)
+     * so an explicit WAL idempotency_key retry can be verified & replayed BEFORE CAS/terminal rejection!
+     */
+    const char *cand_state = "draft";
+    const char *cand_verdict = "DRAFT_RECORDED";
+    int cand_rc = ECSQM_EXIT_OK;
+
+    if (he) {
+        const char *v3 = ecsqm_json_get_str(he, "three_arm_verdict", "");
+        bool cclean = false;
+        int64_t hn = 0;
+        if (!ecsqm_json_get_bool_strict(he, "contamination_clean", &cclean) ||
+            !ecsqm_json_get_int(he, "holdout_sample_n", &hn) || hn <= 0) {
+            return ECSQM_EXIT_USAGE;
+        }
+        if (strcmp(v3, "PASS_NON_INFERIOR") == 0 && cclean && hn >= 50) {
+            cand_state = "holdout_evaluated";
+            cand_verdict = "HOLDOUT_NON_INFERIOR_VERIFIED";
+        } else {
+            cand_state = "rejected";
+            cand_verdict = "REJECT_HOLDOUT_REGRESSION_OR_LEAK";
+            cand_rc = ECSQM_EXIT_FAIL;
+        }
+    } else if (ce) {
+        const char *mv = ecsqm_json_get_str(ce, "msprt_verdict", "");
+        const char *sv = ecsqm_json_get_str(ce, "slo_verdict", "");
+        if (strcmp(mv, "PROMOTE_CANARY") == 0 && strcmp(sv, "SLO_BUDGET_HEALTHY") == 0) {
+            cand_state = "canary_validated";
+            cand_verdict = "CANARY_DRIFT_GUARD_VERIFIED";
+        } else {
+            cand_state = "rejected";
+            cand_verdict = "REJECT_CANARY_DRIFT_OR_SLO_BURN";
+            cand_rc = ECSQM_EXIT_FAIL;
+        }
+    } else if (pe) {
+        const char *approver = ecsqm_json_get_str(pe, "approver_id", "");
+        bool empty_app = true;
+        for (const char *ap = approver; *ap; ++ap) if (!isspace((unsigned char)*ap)) { empty_app = false; break; }
+        if (empty_app || ascii_ci_eq_trimmed(approver, proposer) || ascii_ci_eq_trimmed(approver, orig_proposer)) {
+            cand_state = "rejected";
+            cand_verdict = "REJECT_SELF_OR_MISSING_PROMOTION_APPROVER";
+            cand_rc = ECSQM_EXIT_FAIL;
+        } else {
+            cand_state = "promoted";
+            cand_verdict = "PROMOTED_WITH_APPROVAL_AND_WAL_CAS";
+        }
+    }
+
+    const char *explicit_idem = ecsqm_json_get_str(payload, "idempotency_key", "");
+    if (use_wal && *explicit_idem) {
+        ecsqm_buf_t mut_s, rv_s, replay_rcpt;
+        ecsqm_buf_init(&mut_s);
+        ecsqm_buf_init(&rv_s);
+        ecsqm_buf_init(&replay_rcpt);
+        bool mb_ok = ecsqm_buf_puts(&mut_s, "{") &&
+                     ecsqm_buf_append_json_str(&mut_s, prop_key) &&
+                     ecsqm_buf_puts(&mut_s, ":{\"orig_proposer\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, orig_proposer) &&
+                     ecsqm_buf_puts(&mut_s, ",\"proposal_id\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, pid) &&
+                     ecsqm_buf_puts(&mut_s, ",\"target_surface\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, surf) &&
+                     ecsqm_buf_printf(&mut_s, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"}}", cand_state, cand_verdict, diff_sha) &&
+                     ecsqm_buf_puts(&rv_s, "{") &&
+                     ecsqm_buf_append_json_str(&rv_s, prop_key) &&
+                     ecsqm_buf_printf(&rv_s, ":%lld}", (long long)expected_rev);
+        char perr[128];
+        ecsqm_json_t *mut_doc = mb_ok ? ecsqm_json_parse(mut_s.data, mut_s.len, false, perr, sizeof(perr)) : NULL;
+        ecsqm_json_t *rv_doc  = mb_ok ? ecsqm_json_parse(rv_s.data, rv_s.len, true, perr, sizeof(perr)) : NULL;
+        ecsqm_buf_free(&mut_s);
+        ecsqm_buf_free(&rv_s);
+        if (!mut_doc || !rv_doc) {
+            ecsqm_json_free(mut_doc);
+            ecsqm_json_free(rv_doc);
+            ecsqm_buf_free(&replay_rcpt);
+            return ECSQM_EXIT_FAIL;
+        }
+        int rep_rc = ecsqm_wal_try_replay_disk(ledger_path, explicit_idem, proposer, mut_doc, rv_doc, &replay_rcpt);
+        ecsqm_json_free(mut_doc);
+        ecsqm_json_free(rv_doc);
+        if (rep_rc == 0) {
+            bool out_ok = ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":") &&
+                          ecsqm_buf_append_json_str(json_out, pid) &&
+                          ecsqm_buf_printf(json_out, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"", cand_state, cand_verdict, diff_sha) &&
+                          (replay_rcpt.len == 0 || !replay_rcpt.data || ecsqm_buf_printf(json_out, ",\"wal_receipt\":%s", replay_rcpt.data)) &&
+                          ecsqm_buf_puts(json_out, "}");
+            ecsqm_buf_free(&replay_rcpt);
+            return out_ok ? cand_rc : ECSQM_EXIT_FAIL;
+        }
+        ecsqm_buf_free(&replay_rcpt);
+        if (rep_rc == 2 || rep_rc == 3) {
+            const char *wv = (rep_rc == 2) ? "REJECT_WAL_IDEMPOTENCY_CONFLICT" : "FAIL_WAL_PERSISTENCE";
+            ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
+            ecsqm_buf_append_json_str(json_out, pid);
+            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"}", wv, diff_sha);
+            return ECSQM_EXIT_FAIL;
+        }
+    }
+
+    if (use_wal) {
+        if (disk_rev > 0 && !rv_in) {
+            if (stage_inputs == 0) {
+                ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
+                ecsqm_buf_append_json_str(json_out, pid);
+                ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_STATE_DEMOTION_TO_DRAFT\",\"diff_sha256\":\"%s\"}", diff_sha);
+                return ECSQM_EXIT_FAIL;
             }
+            if (err_buf) snprintf(err_buf, err_cap, "Advancing an existing WAL proposal requires explicit read_versions");
+            return ECSQM_EXIT_USAGE;
         }
         /* Check optimistic CAS staleness BEFORE terminal-state check so stale readers get REJECT_WAL_STALE_REVISION_CAS */
         if (expected_rev != disk_rev) {
@@ -1789,24 +1934,17 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
         }
     }
 
+    int final_rc = cand_rc;
     if (he) {
-        const char *v3 = ecsqm_json_get_str(he, "three_arm_verdict", "");
-        bool cclean = false;
-        int64_t hn = 0;
-        if (!ecsqm_json_get_bool_strict(he, "contamination_clean", &cclean) ||
-            !ecsqm_json_get_int(he, "holdout_sample_n", &hn) || hn <= 0) {
-            return ECSQM_EXIT_USAGE;
-        }
-        if (strcmp(v3, "PASS_NON_INFERIOR") == 0 && cclean && hn >= 50) {
-            holdout_ok = true;
-            state = "holdout_evaluated";
-            verdict = "HOLDOUT_NON_INFERIOR_VERIFIED";
-        } else {
+        if (use_wal && (disk_rev <= 0 || strcmp(prev_state_name, "draft") != 0)) {
             ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
             ecsqm_buf_append_json_str(json_out, pid);
-            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_HOLDOUT_REGRESSION_OR_LEAK\",\"diff_sha256\":\"%s\"}", diff_sha);
+            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_MISSING_PREREQUISITE_DRAFT_STAGE\",\"diff_sha256\":\"%s\"}", diff_sha);
             return ECSQM_EXIT_FAIL;
         }
+        state = cand_state;
+        verdict = cand_verdict;
+        if (final_rc == ECSQM_EXIT_OK) holdout_ok = true;
     }
 
     if (ce) {
@@ -1816,38 +1954,26 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
             ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_MISSING_PREREQUISITE_HOLDOUT_STAGE\",\"diff_sha256\":\"%s\"}", diff_sha);
             return ECSQM_EXIT_FAIL;
         }
-        const char *mv = ecsqm_json_get_str(ce, "msprt_verdict", "");
-        const char *sv = ecsqm_json_get_str(ce, "slo_verdict", "");
-        if (strcmp(mv, "PROMOTE_CANARY") == 0 && strcmp(sv, "SLO_BUDGET_HEALTHY") == 0) {
-            canary_ok = true;
-            state = "canary_validated";
-            verdict = "CANARY_DRIFT_GUARD_VERIFIED";
-        } else {
-            ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
-            ecsqm_buf_append_json_str(json_out, pid);
-            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_CANARY_DRIFT_OR_SLO_BURN\",\"diff_sha256\":\"%s\"}", diff_sha);
-            return ECSQM_EXIT_FAIL;
-        }
+        state = cand_state;
+        verdict = cand_verdict;
+        if (final_rc == ECSQM_EXIT_OK) canary_ok = true;
     }
 
     if (pe) {
-        const char *approver = ecsqm_json_get_str(pe, "approver_id", "");
         if (!holdout_ok || !canary_ok || strcmp(prev_state_name, "canary_validated") != 0) {
             ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
             ecsqm_buf_append_json_str(json_out, pid);
             ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_MISSING_CANARY_OR_HOLDOUT_STAGE\",\"diff_sha256\":\"%s\"}", diff_sha);
             return ECSQM_EXIT_FAIL;
         }
-        bool empty_app = true;
-        for (const char *ap = approver; *ap; ++ap) if (!isspace((unsigned char)*ap)) { empty_app = false; break; }
-        if (empty_app || ascii_ci_eq_trimmed(approver, proposer) || ascii_ci_eq_trimmed(approver, orig_proposer)) {
+        if (final_rc != ECSQM_EXIT_OK) {
             ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
             ecsqm_buf_append_json_str(json_out, pid);
-            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"REJECT_SELF_OR_MISSING_PROMOTION_APPROVER\",\"diff_sha256\":\"%s\"}", diff_sha);
+            ecsqm_buf_printf(json_out, ",\"state\":\"rejected\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"}", cand_verdict, diff_sha);
             return ECSQM_EXIT_FAIL;
         }
-        state = "promoted";
-        verdict = "PROMOTED_WITH_APPROVAL_AND_WAL_CAS";
+        state = cand_state;
+        verdict = cand_verdict;
     }
 
     ecsqm_buf_t wal_rcpt;
@@ -1855,30 +1981,35 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
     if (use_wal) {
         char def_idem[256];
         snprintf(def_idem, sizeof(def_idem), "%s:%s:%lld", pid, state, (long long)expected_rev);
-        const char *idem_k = ecsqm_json_get_str(payload, "idempotency_key", def_idem);
+        const char *idem_k = *explicit_idem ? explicit_idem : def_idem;
 
         ecsqm_buf_t mut_s, rv_s;
         ecsqm_buf_init(&mut_s);
         ecsqm_buf_init(&rv_s);
-        ecsqm_buf_puts(&mut_s, "{");
-        ecsqm_buf_append_json_str(&mut_s, prop_key);
-        ecsqm_buf_puts(&mut_s, ":{\"orig_proposer\":");
-        ecsqm_buf_append_json_str(&mut_s, orig_proposer);
-        ecsqm_buf_puts(&mut_s, ",\"proposal_id\":");
-        ecsqm_buf_append_json_str(&mut_s, pid);
-        ecsqm_buf_puts(&mut_s, ",\"target_surface\":");
-        ecsqm_buf_append_json_str(&mut_s, surf);
-        ecsqm_buf_printf(&mut_s, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"}}", state, verdict, diff_sha);
-
-        ecsqm_buf_puts(&rv_s, "{");
-        ecsqm_buf_append_json_str(&rv_s, prop_key);
-        ecsqm_buf_printf(&rv_s, ":%lld}", (long long)expected_rev);
+        bool mb_ok = ecsqm_buf_puts(&mut_s, "{") &&
+                     ecsqm_buf_append_json_str(&mut_s, prop_key) &&
+                     ecsqm_buf_puts(&mut_s, ":{\"orig_proposer\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, orig_proposer) &&
+                     ecsqm_buf_puts(&mut_s, ",\"proposal_id\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, pid) &&
+                     ecsqm_buf_puts(&mut_s, ",\"target_surface\":") &&
+                     ecsqm_buf_append_json_str(&mut_s, surf) &&
+                     ecsqm_buf_printf(&mut_s, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"}}", state, verdict, diff_sha) &&
+                     ecsqm_buf_puts(&rv_s, "{") &&
+                     ecsqm_buf_append_json_str(&rv_s, prop_key) &&
+                     ecsqm_buf_printf(&rv_s, ":%lld}", (long long)expected_rev);
 
         char perr[128];
-        ecsqm_json_t *mut_doc = ecsqm_json_parse(mut_s.data, mut_s.len, false, perr, sizeof(perr));
-        ecsqm_json_t *rv_doc  = ecsqm_json_parse(rv_s.data, rv_s.len, true, perr, sizeof(perr));
+        ecsqm_json_t *mut_doc = mb_ok ? ecsqm_json_parse(mut_s.data, mut_s.len, false, perr, sizeof(perr)) : NULL;
+        ecsqm_json_t *rv_doc  = mb_ok ? ecsqm_json_parse(rv_s.data, rv_s.len, true, perr, sizeof(perr)) : NULL;
         ecsqm_buf_free(&mut_s);
         ecsqm_buf_free(&rv_s);
+        if (!mut_doc || !rv_doc) {
+            ecsqm_json_free(mut_doc);
+            ecsqm_json_free(rv_doc);
+            ecsqm_buf_free(&wal_rcpt);
+            return ECSQM_EXIT_FAIL;
+        }
 
         int wrc = ecsqm_wal_commit_disk_json(ledger_path, idem_k, proposer, mut_doc, rv_doc, &wal_rcpt, err_buf, err_cap);
         ecsqm_json_free(mut_doc);
@@ -1893,13 +2024,11 @@ int ecsqm_cmd_self_improvement_json(const ecsqm_json_t *payload, const char *led
         }
     }
 
-    ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":");
-    ecsqm_buf_append_json_str(json_out, pid);
-    ecsqm_buf_printf(json_out, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"", state, verdict, diff_sha);
-    if (wal_rcpt.len > 0 && wal_rcpt.data) {
-        ecsqm_buf_printf(json_out, ",\"wal_receipt\":%s", wal_rcpt.data);
-    }
-    ecsqm_buf_puts(json_out, "}");
+    bool out_ok = ecsqm_buf_puts(json_out, "{\"schema\":\"self-improvement/v1\",\"proposal_id\":") &&
+                  ecsqm_buf_append_json_str(json_out, pid) &&
+                  ecsqm_buf_printf(json_out, ",\"state\":\"%s\",\"verdict\":\"%s\",\"diff_sha256\":\"%s\"", state, verdict, diff_sha) &&
+                  (wal_rcpt.len == 0 || !wal_rcpt.data || ecsqm_buf_printf(json_out, ",\"wal_receipt\":%s", wal_rcpt.data)) &&
+                  ecsqm_buf_puts(json_out, "}");
     ecsqm_buf_free(&wal_rcpt);
-    return ECSQM_EXIT_OK;
+    return out_ok ? final_rc : ECSQM_EXIT_FAIL;
 }

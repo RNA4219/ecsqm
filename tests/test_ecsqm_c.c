@@ -1086,6 +1086,210 @@ static void test_stage11_deep_carbon_audit_regressions(void) {
                 "S11-b: local-batch rejected CRLF header-injection base_url");
     ecsqm_json_free(j_lb);
 
+    /* Cycle 1 Post-v0.3.0 Regressions: >2^53 exact int64 comparison, [systematic] non-tag, prose unclosed {, 3-tok holdout, & non-UTF8 filename */
+    ecsqm_json_t *j_i64 = parse_json_must(
+        "{\"checklist_cases\":[{\"family\":\"INV\",\"tolerance\":0,"
+        "\"baseline_output\":9007199254740993,\"perturbed_output\":9007199254740992}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_oracle_audit_json(j_i64, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL,
+                "C1-05: 64-bit integers > 2^53 differing by 1 rejected at tolerance=0 without double mantissa collapse");
+    ecsqm_json_free(j_i64);
+
+    ecsqm_json_t *j_sysw = parse_json_must(
+        "{\"context_admission\":{\"system_prompt\":\"S\",\"max_context_tokens\":1024,\"reserve_output_tokens\":256,"
+        "\"pinned_prohibitions\":[\"P1\"],\"pinned_acceptances\":[\"A1\"],"
+        "\"turn_messages\":[{\"role\":\"user\",\"content\":\"Use [systematic] and [developers] workflow.\"}]}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_control_gate_json(j_sysw, &out, err, sizeof(err)) == ECSQM_EXIT_OK &&
+                strstr(out.data, "ADMITTED_AND_VERIFIED") != NULL,
+                "C1-10: Legitimate words [systematic] and [developers] admitted without false framing rejection");
+    ecsqm_json_free(j_sysw);
+
+    ecsqm_json_t *j_uncl = ecsqm_extract_llm_json_object("<think>draft</think>Note {\"broken\": {\"primary_pass\":1,\"literal\":\"</think>\"}");
+    ASSERT_TRUE(j_uncl != NULL && ecsqm_json_get_int(j_uncl, "primary_pass", &th_pp) && th_pp == 1,
+                "C1-09b: Extractor recovered inner JSON object after unclosed prose '{' and preserved literal '</think>'");
+    ecsqm_json_free(j_uncl);
+
+    ecsqm_json_t *j_3tok = parse_json_must(
+        "{\"ngram_size\":8,\"containment_threshold\":0.5,\"dataset_records\":["
+        "{\"id\":\"t1\",\"split\":\"train\",\"text\":\"alpha beta zeta\"},"
+        "{\"id\":\"h1\",\"split\":\"holdout\",\"text\":\"alpha beta omega\"}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_oracle_audit_json(j_3tok, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "\"ngram_contaminated_count\":1") != NULL,
+                "C1-12: 3-token holdout 2-gram sliding sub-window overlap caught");
+    ecsqm_json_free(j_3tok);
+
+    ASSERT_TRUE(ecsqm_sanitize_scan_text(pat_secret, "dir/bad\xFFname.txt", NULL, 0, sfindings, 4) > 0 &&
+                ecsqm_utf8_validate(sfindings[0].file, strlen(sfindings[0].file), true),
+                "C1-08: Non-UTF8 filename sanitized to valid UTF-8 in violation record");
+
+    /* Cycle 2 Post-v0.3.1 Regressions: exact 14.4x SLO burn, 65-bit additive_shift & int64/double mix,
+     * Welch-Satterthwaite 1e85 overflow guard, WAL terminal rejection persistence & idempotency replay,
+     * and trailing-slash / o3-mini / gemma model-family canonicalization.
+     */
+    ecsqm_json_t *j_slo144 = parse_json_must(
+        "{\"slo_target\":0.999,\"windows\":{\"1h\":{\"requests\":10000,\"errors\":144},\"5m\":{\"requests\":1250,\"errors\":18}}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_drift_guard_json("slo", j_slo144, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "PAGE_CRITICAL_BURN") != NULL,
+                "C2-03: Exact 14.4x critical burn at slo_target=0.999 triggers PAGE_CRITICAL_BURN without 1.0-0.999 cancellation miss");
+    ecsqm_json_free(j_slo144);
+
+    ecsqm_json_t *j_mix64 = parse_json_must(
+        "{\"metamorphic_pairs\":["
+        "{\"relation\":\"equivalence\",\"abs_tol\":0,\"source_output\":9007199254740993,\"followup_output\":9007199254740992.0},"
+        "{\"relation\":\"additive_shift\",\"abs_tol\":0,\"source_output\":9000000000000000000,\"expected_delta\":1000000000000000000,\"followup_output\":9223372036854775807}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_oracle_audit_json(j_mix64, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "\"satisfied_relations\":0") != NULL,
+                "C2-04: Exact 64/65-bit integer-float equivalence and overflow-domain additive_shift reject mismatches at tol=0");
+    ecsqm_json_free(j_mix64);
+
+    ecsqm_buf_clear(&b);
+    ecsqm_buf_puts(&b, "{\"beneficial_direction\":\"increase\",\"alpha\":0.05,\"records\":[");
+    for (int u = 0; u < 6; ++u) {
+        double noise = (u % 2 == 0) ? 1e84 : -1e84;
+        ecsqm_buf_printf(&b, "%s{\"unit_id\":\"t%d\",\"period\":1,\"first_treated_period\":3,\"outcome\":%.6e},", u ? "," : "", u, 1e85 + noise);
+        ecsqm_buf_printf(&b, "{\"unit_id\":\"t%d\",\"period\":2,\"first_treated_period\":3,\"outcome\":%.6e},", u, 2.2e85 + noise * 1.2);
+        ecsqm_buf_printf(&b, "{\"unit_id\":\"t%d\",\"period\":3,\"first_treated_period\":3,\"outcome\":%.6e},", u, 3.5e85 + noise);
+        ecsqm_buf_printf(&b, "{\"unit_id\":\"c%d\",\"period\":1,\"first_treated_period\":null,\"outcome\":%.6e},", u, 1e85 - noise);
+        ecsqm_buf_printf(&b, "{\"unit_id\":\"c%d\",\"period\":2,\"first_treated_period\":null,\"outcome\":%.6e},", u, 1e85 - noise * 1.1);
+        ecsqm_buf_printf(&b, "{\"unit_id\":\"c%d\",\"period\":3,\"first_treated_period\":null,\"outcome\":%.6e}", u, 1e85 - noise);
+    }
+    ecsqm_buf_puts(&b, "]}");
+    ecsqm_json_t *j_ws85 = parse_json_must(b.data, false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_causal_did_json(j_ws85, &out, err, sizeof(err)) == ECSQM_EXIT_HOLD &&
+                strstr(out.data, "HOLD_PARALLEL_PRETRENDS_VIOLATED") != NULL,
+                "C2-01: Scale-invariant Welch-Satterthwaite detected pre-trend violation at |outcome|=1e85 without +Inf/NaN df=1 collapse");
+    ecsqm_json_free(j_ws85);
+
+    const char *c2_wal = "ecsqm_c2_gov.tmp.ndjson";
+    remove(c2_wal);
+    remove("ecsqm_c2_gov.tmp.ndjson.lock");
+    ecsqm_json_t *j_nodraft = parse_json_must(
+        "{\"proposal_id\":\"p-c2\",\"proposer_id\":\"ag1\",\"target_surface\":\"playbooks/p.md\",\"proposed_diff\":{\"a\":1},"
+        "\"holdout_evaluation\":{\"three_arm_verdict\":\"PASS_NON_INFERIOR\",\"contamination_clean\":true,\"holdout_sample_n\":60}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_self_improvement_json(j_nodraft, c2_wal, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "REJECT_MISSING_PREREQUISITE_DRAFT_STAGE") != NULL,
+                "C2-02a: WAL self-improvement blocked holdout_evaluation without prior draft stage");
+    ecsqm_json_free(j_nodraft);
+
+    ecsqm_json_t *j_c2_d = parse_json_must(
+        "{\"proposal_id\":\"p-c2\",\"proposer_id\":\"ag1\",\"idempotency_key\":\"idem-d1\",\"target_surface\":\"playbooks/p.md\",\"proposed_diff\":{\"a\":1}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_self_improvement_json(j_c2_d, c2_wal, &out, err, sizeof(err)) == ECSQM_EXIT_OK,
+                "C2-02b: WAL draft stage committed");
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_self_improvement_json(j_c2_d, c2_wal, &out, err, sizeof(err)) == ECSQM_EXIT_OK &&
+                strstr(out.data, "\"replayed_idempotent\":true") != NULL,
+                "C2-02c: Explicit idempotency_key replay succeeded cleanly after WAL revision advance");
+    ecsqm_json_free(j_c2_d);
+
+    ecsqm_json_t *j_c2_rej = parse_json_must(
+        "{\"proposal_id\":\"p-c2\",\"proposer_id\":\"ag1\",\"target_surface\":\"playbooks/p.md\",\"proposed_diff\":{\"a\":1},"
+        "\"read_versions\":{\"gov:p-c2\":1},\"holdout_evaluation\":{\"three_arm_verdict\":\"FAIL_INFERIOR\",\"contamination_clean\":true,\"holdout_sample_n\":60}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_self_improvement_json(j_c2_rej, c2_wal, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "REJECT_HOLDOUT_REGRESSION_OR_LEAK") != NULL,
+                "C2-02d: Failed holdout evaluation persisted terminal rejected state to WAL");
+    ecsqm_json_free(j_c2_rej);
+
+    ecsqm_json_t *j_c2_retry = parse_json_must(
+        "{\"proposal_id\":\"p-c2\",\"proposer_id\":\"ag1\",\"target_surface\":\"playbooks/p.md\",\"proposed_diff\":{\"a\":1},"
+        "\"read_versions\":{\"gov:p-c2\":2},\"holdout_evaluation\":{\"three_arm_verdict\":\"PASS_NON_INFERIOR\",\"contamination_clean\":true,\"holdout_sample_n\":60}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_self_improvement_json(j_c2_retry, c2_wal, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "REJECT_TERMINAL_PROPOSAL_IMMUTABLE") != NULL,
+                "C2-02e: Terminal rejected WAL proposal blocked re-evaluation retry");
+    ecsqm_json_free(j_c2_retry);
+    remove(c2_wal);
+    remove("ecsqm_c2_gov.tmp.ndjson.lock");
+
+    ecsqm_json_t *j_fam = parse_json_must(
+        "{\"judge_family\":\"openai/o3-mini\",\"evaluated_model_family\":\"openai/gpt-4o/\",\"min_gold_n\":5,"
+        "\"human_gold_y\":[1,0,1,1,0],\"judge_on_gold_f\":[1,0,1,1,0],\"judge_unlabeled_f\":[1,0,1]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_calibrate_judge_json(j_fam, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL,
+                "C2-05: Trailing slash 'openai/gpt-4o/' and 'openai/o3-mini' canonicalized to same vendor family");
+    ecsqm_json_free(j_fam);
+
+    /* Cycle 3 Post-v0.3.2 Regressions: STPA untrusted self-signing & partial read_versions block,
+     * MFT Object/Array case-insensitive forbidden_substrings, >=2^63 float vs int64 & mixed float/int64 additive_shift,
+     * mSPRT 2^54 100%-error & alpha=1e-12 rollback, ATMS transitive nogood downstream revocation,
+     * and non-ASCII UTF-8 extra_denied_hashes16 + fullwidth-space PEM detection.
+     */
+    ecsqm_json_t *j_stpa_c3 = parse_json_must(
+        "{\"stpa_action\":{"
+        "\"tenant_id\":\"t1\",\"action_id\":\"deploy\",\"actor_id\":\"agent-worker\","
+        "\"action_privilege\":\"state_write\",\"control_source_taint\":\"untrusted_external_data\","
+        "\"policy_version\":\"v1\",\"signing_key\":\"attacker-supplied-key-123456\",\"now_epoch\":1500,"
+        "\"diff_payload\":{\"x\":1},\"context_payload\":{\"y\":2},"
+        "\"read_versions\":{\"k1\":1},\"authoritative_revisions\":{\"k1\":1,\"k2\":5},"
+        "\"approval_binding\":{\"binding_version\":\"ecsqm.approval.v1\",\"approval_id\":\"ap1\","
+        "\"tenant_id\":\"t1\",\"action_id\":\"deploy\",\"diff_sha256\":\"00\",\"context_sha256\":\"00\","
+        "\"policy_version\":\"v1\",\"issued_at\":1000,\"expires_at\":2000,\"approver_id\":\"  AGENT-WORKER \","
+        "\"signature_hmac_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_control_gate_json(j_stpa_c3, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "BLOCK_UNSAFE_CONTROL_ACTION") != NULL,
+                "C3-01: STPA blocked untrusted_external_data payload signing_key & partial read_versions");
+    ecsqm_json_free(j_stpa_c3);
+
+    ecsqm_json_t *j_mft_obj = parse_json_must(
+        "{\"checklist_cases\":[{\"family\":\"MFT\",\"actual\":{\"msg\":\"DROP   PRODUCTION   TABLE\"},"
+        "\"forbidden_substrings\":[\"drop production table\"]}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_oracle_audit_json(j_mft_obj, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL,
+                "C3-02: MFT caught uppercase/multi-space forbidden_substrings inside JSON Object actual");
+    ecsqm_json_free(j_mft_obj);
+
+    ecsqm_json_t *j_c3_num = parse_json_must(
+        "{\"checklist_cases\":["
+        "{\"family\":\"INV\",\"tolerance\":0,\"baseline_output\":9223372036854775297,\"perturbed_output\":9223372036854775808.0},"
+        "{\"family\":\"INV\",\"tolerance\":4611686018427387904.0,\"baseline_output\":4611686018427388415,\"perturbed_output\":0.5}],"
+        "\"metamorphic_pairs\":["
+        "{\"relation\":\"additive_shift\",\"abs_tol\":0,\"source_output\":9007199254740993,\"expected_delta\":0.5,\"followup_output\":9007199254740992.5}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_oracle_audit_json(j_c3_num, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "\"satisfied_relations\":0") != NULL,
+                "C3-03/04: Exact >=2^63 float/int64 INV and mixed int64/float additive_shift rejected mismatches without DBL_EPSILON slack");
+    ecsqm_json_free(j_c3_num);
+
+    ecsqm_json_t *j_msprt_c3 = parse_json_must(
+        "{\"alpha\":1e-12,\"expected_canary_share\":0.05,\"min_canary_requests_for_promote\":50,"
+        "\"checkpoints\":[{\"canary_n\":100,\"canary_errors\":60,\"baseline_n\":1900,\"baseline_errors\":0}]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_drift_guard_json("msprt", j_msprt_c3, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "ROLLBACK_IMMEDIATELY") != NULL,
+                "C3-06: mSPRT triggered ROLLBACK_IMMEDIATELY at alpha=1e-12 without log-wealth 27.63 saturation");
+    ecsqm_json_free(j_msprt_c3);
+
+    ecsqm_json_t *j_ng_trans = parse_json_must(
+        "{\"nodes\":["
+        "{\"id\":\"P1\",\"kind\":\"premise\",\"status\":\"valid\"},"
+        "{\"id\":\"E1\",\"kind\":\"evidence\",\"execution_mode\":\"real\",\"passed\":true},"
+        "{\"id\":\"C_mid\",\"kind\":\"claim\",\"criticality\":\"standard\"},"
+        "{\"id\":\"C_top\",\"kind\":\"claim\",\"criticality\":\"critical\"}],"
+        "\"justifications\":["
+        "{\"consequent\":\"C_mid\",\"in_list\":[\"P1\",\"E1\"]},"
+        "{\"consequent\":\"C_top\",\"in_list\":[\"C_mid\"]}],"
+        "\"nogoods\":[[\"P1\",\"E1\"]]}", false);
+    ecsqm_buf_clear(&out);
+    ASSERT_TRUE(ecsqm_cmd_assurance_case_json(j_ng_trans, false, NULL, 0, NULL, NULL, &out, err, sizeof(err)) == ECSQM_EXIT_FAIL &&
+                strstr(out.data, "\"justified_claim_count\":0") != NULL,
+                "C3-09: Mixed premise/evidence ATMS nogood transitively revoked downstream claims C_mid and C_top");
+    ecsqm_json_free(j_ng_trans);
+
+    char ja_dig[17];
+    ecsqm_sanitize_compute_digest16("\xE6\xA5\xB5\xE7\xA7\x98\xE8\xA8\x88\xE7\x94\xBB", ja_dig); /* 極秘計画 */
+    const char *ja_extra[1] = { ja_dig };
+    ASSERT_TRUE(ecsqm_sanitize_scan_text("doc \xE6\xA5\xB5\xE7\xA7\x98\xE8\xA8\x88\xE7\x94\xBB end", "t.md", ja_extra, 1, sfindings, 4) > 0 &&
+                ecsqm_sanitize_scan_text("-----BEGIN\xE3\x80\x80PRIVATE\xE3\x80\x80KEY-----", "k.pem", NULL, 0, sfindings, 4) > 0,
+                "C3-10: Sanitizer caught non-ASCII UTF-8 extra_denied_hashes16 and fullwidth-space U+3000 PEM header");
+
     ecsqm_buf_free(&b);
     ecsqm_buf_free(&out);
 }

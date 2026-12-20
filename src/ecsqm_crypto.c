@@ -224,61 +224,118 @@ bool ecsqm_buf_append_json_str(ecsqm_buf_t *b, const char *s) {
 
 /* ---------------- Hardened Streaming & Crash-Durable File I/O ---------------- */
 
+#ifdef _WIN32
+static wchar_t *utf8_to_wide_alloc_crypto(const char *u8) {
+    if (!u8) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, u8, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, u8, -1, w, wlen) == 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+#endif
+
 char *ecsqm_read_file_raw(const char *path, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!path || !*path) return NULL;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
 
 #ifdef _WIN32
-    int fd = _fileno(fp);
-    struct __stat64 st;
-    if (fd < 0 || _fstat64(fd, &st) != 0 || (st.st_mode & _S_IFDIR) != 0 ||
-        (st.st_mode & _S_IFREG) == 0 || (uint64_t)st.st_size > ECSQM_MAX_READ_FILE_BYTES) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t hint = (size_t)st.st_size;
-#else
-    int fd = fileno(fp);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) ||
-        !S_ISREG(st.st_mode) || (uint64_t)st.st_size > ECSQM_MAX_READ_FILE_BYTES) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t hint = (size_t)st.st_size;
-#endif
+    wchar_t *wpath = utf8_to_wide_alloc_crypto(path);
+    if (!wpath) return NULL;
+    HANDLE h = CreateFileW(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
 
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &bhfi) ||
+        (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        CloseHandle(h);
+        return NULL;
+    }
+    uint64_t fsz = ((uint64_t)bhfi.nFileSizeHigh << 32) | (uint64_t)bhfi.nFileSizeLow;
+    if (fsz > ECSQM_MAX_READ_FILE_BYTES) {
+        CloseHandle(h);
+        return NULL;
+    }
+    ecsqm_buf_t acc;
+    ecsqm_buf_init(&acc);
+    if (!ecsqm_buf_reserve(&acc, fsz > 0 ? (size_t)fsz : 16)) {
+        CloseHandle(h);
+        return NULL;
+    }
+    char chunk[16384];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, chunk, (DWORD)sizeof(chunk), &got, NULL)) {
+            ecsqm_buf_free(&acc);
+            CloseHandle(h);
+            return NULL;
+        }
+        if (got == 0) break;
+        if ((uint64_t)(acc.len + (size_t)got) > ECSQM_MAX_READ_FILE_BYTES ||
+            !ecsqm_buf_append(&acc, chunk, (size_t)got)) {
+            ecsqm_buf_free(&acc);
+            CloseHandle(h);
+            return NULL;
+        }
+    }
+    CloseHandle(h);
+    if (out_len) *out_len = acc.len;
+    return acc.data;
+#else
+    int flags = O_RDONLY;
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return NULL;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) ||
+        !S_ISREG(st.st_mode) || (uint64_t)st.st_size > ECSQM_MAX_READ_FILE_BYTES) {
+        close(fd);
+        return NULL;
+    }
+    size_t hint = (size_t)st.st_size;
     ecsqm_buf_t acc;
     ecsqm_buf_init(&acc);
     if (!ecsqm_buf_reserve(&acc, hint > 0 ? hint : 16)) {
-        fclose(fp);
+        close(fd);
         return NULL;
     }
-
     char chunk[16384];
     for (;;) {
-        size_t got = fread(chunk, 1, sizeof(chunk), fp);
-        if (got > 0) {
-            if ((uint64_t)(acc.len + got) > ECSQM_MAX_READ_FILE_BYTES || !ecsqm_buf_append(&acc, chunk, got)) {
-                ecsqm_buf_free(&acc);
-                fclose(fp);
-                return NULL;
-            }
+        ssize_t got = read(fd, chunk, sizeof(chunk));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            ecsqm_buf_free(&acc);
+            close(fd);
+            return NULL;
         }
-        if (got < sizeof(chunk)) {
-            if (ferror(fp)) {
-                ecsqm_buf_free(&acc);
-                fclose(fp);
-                return NULL;
-            }
-            break;
+        if (got == 0) break;
+        if ((uint64_t)(acc.len + (size_t)got) > ECSQM_MAX_READ_FILE_BYTES ||
+            !ecsqm_buf_append(&acc, chunk, (size_t)got)) {
+            ecsqm_buf_free(&acc);
+            close(fd);
+            return NULL;
         }
     }
-    fclose(fp);
+    close(fd);
     if (out_len) *out_len = acc.len;
     return acc.data;
+#endif
 }
 
 char *ecsqm_read_file_utf8(const char *path, size_t *out_len) {
@@ -363,24 +420,47 @@ bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_
 
     if (append) {
 #ifdef _WIN32
-        DWORD attrs = GetFileAttributesA(path);
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        wchar_t *wpath = utf8_to_wide_alloc_crypto(path);
+        if (!wpath) return false;
+        HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wpath);
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        BY_HANDLE_FILE_INFORMATION bhfi;
+        LARGE_INTEGER zero_off, orig_pos;
+        zero_off.QuadPart = 0;
+        orig_pos.QuadPart = 0;
+        if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &bhfi) ||
+            (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+            !SetFilePointerEx(h, zero_off, &orig_pos, FILE_END)) {
+            CloseHandle(h);
             return false;
         }
-        int fd = _open(path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, _S_IREAD | _S_IWRITE);
-        if (fd < 0) return false;
-        __int64 orig_sz = _lseeki64(fd, 0, SEEK_END);
-        FILE *fp = _fdopen(fd, "ab");
-        if (!fp) { _close(fd); return false; }
-        bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
-        if (!ok && orig_sz >= 0) {
-            fflush(fp);
-            (void)_chsize_s(_fileno(fp), orig_sz);
+        bool ok = true;
+        size_t off = 0;
+        while (off < len) {
+            DWORD chunk = (len - off > 0x40000000U) ? 0x40000000U : (DWORD)(len - off);
+            DWORD nw = 0;
+            if (!WriteFile(h, data + off, chunk, &nw, NULL) || nw == 0) {
+                ok = false;
+                break;
+            }
+            off += (size_t)nw;
         }
-        if (fclose(fp) != 0) ok = false;
+        if (ok && fsync_disk && !FlushFileBuffers(h)) ok = false;
+        if (!ok) {
+            if (!SetFilePointerEx(h, orig_pos, NULL, FILE_BEGIN) || !SetEndOfFile(h)) ok = false;
+        }
+        if (!CloseHandle(h)) ok = false;
         return ok;
 #else
         int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef O_NONBLOCK
+        flags |= O_NONBLOCK;
+#endif
 #ifdef O_NOFOLLOW
         flags |= O_NOFOLLOW;
 #endif
@@ -392,16 +472,30 @@ bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_
         struct stat st;
         off_t orig_sz = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? st.st_size : -1;
         if (orig_sz < 0) { close(fd); return false; }
-        FILE *fp = fdopen(fd, "ab");
-        if (!fp) { close(fd); return false; }
-        bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
-        if (!ok) {
-            fflush(fp);
-            if (ftruncate(fileno(fp), orig_sz) != 0) {
-                ok = false;
-            }
+#ifdef O_NONBLOCK
+        int cur_fl = fcntl(fd, F_GETFL, 0);
+        if (cur_fl >= 0 && (cur_fl & O_NONBLOCK) != 0) {
+            (void)fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK);
         }
-        if (fclose(fp) != 0) ok = false;
+#endif
+        bool ok = true;
+        size_t off = 0;
+        while (off < len) {
+            size_t chunk = (len - off > 0x40000000U) ? 0x40000000U : (len - off);
+            ssize_t nw = write(fd, data + off, chunk);
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (nw == 0) { ok = false; break; }
+            off += (size_t)nw;
+        }
+        if (ok && fsync_disk && fsync(fd) != 0) ok = false;
+        if (!ok) {
+            if (ftruncate(fd, orig_sz) != 0) ok = false;
+        }
+        if (close(fd) != 0) ok = false;
         if (ok && fsync_disk) fsync_parent_dir_posix(path);
         return ok;
 #endif
