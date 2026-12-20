@@ -3,9 +3,9 @@
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
  *
  * Stage 5 & Unified CLI (C11 Native):
- *   - Zero-Dependency Native Winsock2 / POSIX Socket HTTP/1.1 Local LLM Batch Runner (`local-batch`)
- *     with C11 WAL Resumable Checkpointing, Context Safety Floor, Safe Leading `<think>` Stripper,
- *     and Genuine Bidirectional A/B & B/A Position-Swap Neutralization
+ *   - Zero-Dependency Loopback-Guarded Native Winsock2 / POSIX Socket HTTP/1.1 Local LLM Batch Runner (`local-batch`)
+ *     with C11 WAL Resumable Checkpointing, Strict Bounds/Deadline/Chunked/Content-Length Validation,
+ *     and Symmetric Bidirectional Option-1/Option-2 Position-Swap Neutralization
  *   - Canonical `ecsqm.report.v1` JSON Envelope Emitter & All 15 CLI Subcommands
  */
 #ifdef _WIN32
@@ -19,6 +19,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <netdb.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -35,6 +36,9 @@
 #include <string.h>
 #include <time.h>
 
+#define ECSQM_HTTP_MAX_RESP_BYTES (16U * 1024U * 1024U)
+#define ECSQM_HTTP_DEADLINE_MS    (120000.0)
+
 static double monotonic_ms(void) {
 #ifdef _WIN32
     LARGE_INTEGER freq, now;
@@ -48,43 +52,120 @@ static double monotonic_ms(void) {
 #endif
 }
 
-/* ---------------- Native Zero-Dependency HTTP/1.1 POST Client ---------------- */
+/* ---------------- Native Zero-Dependency Loopback-Guarded HTTP/1.1 POST Client ---------------- */
 
-static bool parse_http_url(const char *url, char *host, size_t hcap, char *port, size_t pcap, char *path_pref, size_t path_cap) {
-    if (!url || !*url) return false;
-    const char *p = url;
-    if (strncmp(p, "http://", 7) == 0) p += 7;
+static bool is_loopback_host(const char *host) {
+    if (!host || !*host) return false;
+    if (strcmp(host, "::1") == 0 || strcmp(host, "0:0:0:0:0:0:0:1") == 0) return true;
+    const char *lh = "localhost";
+    size_t hl = strlen(host);
+    if (hl == 9) {
+        bool eq = true;
+        for (size_t i = 0; i < 9; ++i) {
+            unsigned char c = (unsigned char)host[i];
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            if (c != (unsigned char)lh[i]) { eq = false; break; }
+        }
+        if (eq) return true;
+    }
+    /* Strictly validate 127.a.b.c IPv4 loopback */
+    if (strncmp(host, "127.", 4) == 0) {
+        const char *p = host + 4;
+        for (int oct = 0; oct < 3; ++oct) {
+            if (!isdigit((unsigned char)*p)) return false;
+            int val = 0, digs = 0;
+            while (isdigit((unsigned char)*p) && digs < 4) {
+                val = val * 10 + (*p - '0');
+                p++;
+                digs++;
+            }
+            if (val > 255) return false;
+            if (oct < 2) {
+                if (*p != '.') return false;
+                p++;
+            } else {
+                if (*p != '\0') return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool parse_http_url(
+    const char *url,
+    char *host,
+    size_t hcap,
+    char *port,
+    size_t pcap,
+    char *path_pref,
+    size_t path_cap,
+    bool *out_is_ipv6
+) {
+    if (out_is_ipv6) *out_is_ipv6 = false;
+    if (!url || strncmp(url, "http://", 7) != 0) return false;
+
+    /* Reject any control/whitespace/CRLF, userinfo '@', backslash, query '?', or fragment '#' */
+    for (const unsigned char *u = (const unsigned char *)url; *u; ++u) {
+        if (*u <= 0x20U || *u == 0x7FU || *u == '@' || *u == '\\' || *u == '?' || *u == '#') {
+            return false;
+        }
+    }
+
+    const char *p = url + 7;
     const char *slash = strchr(p, '/');
     size_t hostport_len = slash ? (size_t)(slash - p) : strlen(p);
     if (hostport_len == 0) return false;
 
     if (p[0] == '[') {
-        const char *rb = memchr(p, ']', hostport_len);
+        const char *rb = (const char *)memchr(p, ']', hostport_len);
         if (!rb) return false;
         size_t hl = (size_t)(rb - (p + 1));
         if (hl == 0 || hl >= hcap) return false;
-        memcpy(host, p + 1, hl); host[hl] = '\0';
-        if ((size_t)(rb + 1 - p) < hostport_len && rb[1] == ':') {
-            size_t pl = hostport_len - (size_t)(rb + 2 - p);
+        memcpy(host, p + 1, hl);
+        host[hl] = '\0';
+        size_t consumed = (size_t)(rb + 1 - p);
+        if (consumed < hostport_len) {
+            if (rb[1] != ':') return false;
+            size_t pl = hostport_len - (consumed + 1);
             if (pl == 0 || pl >= pcap) return false;
-            memcpy(port, rb + 2, pl); port[pl] = '\0';
+            memcpy(port, rb + 2, pl);
+            port[pl] = '\0';
         } else {
             snprintf(port, pcap, "80");
         }
+        if (out_is_ipv6) *out_is_ipv6 = true;
     } else {
-        const char *colon = memchr(p, ':', hostport_len);
+        const char *colon = (const char *)memchr(p, ':', hostport_len);
         if (colon) {
             size_t hl = (size_t)(colon - p);
             size_t pl = hostport_len - hl - 1;
             if (hl == 0 || hl >= hcap || pl == 0 || pl >= pcap) return false;
-            memcpy(host, p, hl); host[hl] = '\0';
-            memcpy(port, colon + 1, pl); port[pl] = '\0';
+            if (memchr(colon + 1, ':', pl) != NULL) return false; /* Unbracketed IPv6 rejected */
+            memcpy(host, p, hl);
+            host[hl] = '\0';
+            memcpy(port, colon + 1, pl);
+            port[pl] = '\0';
         } else {
             if (hostport_len >= hcap) return false;
-            memcpy(host, p, hostport_len); host[hostport_len] = '\0';
+            memcpy(host, p, hostport_len);
+            host[hostport_len] = '\0';
             snprintf(port, pcap, "80");
         }
     }
+
+    /* Validate numeric port 1..65535 */
+    long pnum = 0;
+    for (const char *q = port; *q; ++q) {
+        if (!isdigit((unsigned char)*q)) return false;
+        pnum = pnum * 10 + (*q - '0');
+        if (pnum > 65535L) return false;
+    }
+    if (pnum < 1L || pnum > 65535L) return false;
+
+    /* Enforce local loopback boundary (prevents SSRF to private LAN or cloud metadata 169.254.169.254) */
+    if (!is_loopback_host(host)) return false;
+
     if (slash) {
         int rc = snprintf(path_pref, path_cap, "%s", slash);
         if (rc < 0 || (size_t)rc >= path_cap) return false;
@@ -96,32 +177,92 @@ static bool parse_http_url(const char *url, char *host, size_t hcap, char *port,
     return true;
 }
 
-static bool header_has_chunked_te(const char *hdr_start, const char *hdr_end) {
+static bool parse_http_status_line(const char *s, size_t avail, int *out_code) {
+    if (!s || avail < 12) return false;
+    if (strncmp(s, "HTTP/1.", 7) != 0) return false;
+    if (s[7] != '0' && s[7] != '1') return false;
+    if (s[8] != ' ') return false;
+    if (!isdigit((unsigned char)s[9]) || !isdigit((unsigned char)s[10]) || !isdigit((unsigned char)s[11])) return false;
+    if (avail > 12 && s[12] != ' ' && s[12] != '\r') return false;
+    *out_code = (s[9] - '0') * 100 + (s[10] - '0') * 10 + (s[11] - '0');
+    return true;
+}
+
+static bool header_inspect_framing(
+    const char *hdr_start,
+    const char *hdr_end,
+    bool *out_chunked,
+    bool *out_has_cl,
+    size_t *out_cl
+) {
+    *out_chunked = false;
+    *out_has_cl = false;
+    *out_cl = 0;
+
     const char *p = hdr_start;
+    /* Skip status line */
+    const char *first_eol = strstr(p, "\r\n");
+    if (!first_eol || first_eol > hdr_end) return false;
+    p = first_eol + 2;
+
     while (p < hdr_end) {
         const char *eol = strstr(p, "\r\n");
         if (!eol || eol > hdr_end) eol = hdr_end;
         size_t llen = (size_t)(eol - p);
+
         if (llen >= 18) {
-            bool match_te = true;
             const char *te = "transfer-encoding:";
+            bool match_te = true;
             for (size_t i = 0; i < 18; ++i) {
-                if (tolower((unsigned char)p[i]) != te[i]) { match_te = false; break; }
+                unsigned char c = (unsigned char)p[i];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                if (c != (unsigned char)te[i]) { match_te = false; break; }
             }
             if (match_te) {
                 for (size_t i = 18; i + 7 <= llen; ++i) {
                     const char *ck = "chunked";
                     bool m = true;
                     for (size_t k = 0; k < 7; ++k) {
-                        if (tolower((unsigned char)p[i + k]) != ck[k]) { m = false; break; }
+                        unsigned char c = (unsigned char)p[i + k];
+                        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                        if (c != (unsigned char)ck[k]) { m = false; break; }
                     }
-                    if (m) return true;
+                    if (m) *out_chunked = true;
                 }
+            }
+        }
+        if (llen >= 15) {
+            const char *cl = "content-length:";
+            bool match_cl = true;
+            for (size_t i = 0; i < 15; ++i) {
+                unsigned char c = (unsigned char)p[i];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                if (c != (unsigned char)cl[i]) { match_cl = false; break; }
+            }
+            if (match_cl) {
+                size_t pos = 15;
+                while (pos < llen && (p[pos] == ' ' || p[pos] == '\t')) pos++;
+                if (pos >= llen || !isdigit((unsigned char)p[pos])) return false;
+                size_t val = 0;
+                while (pos < llen && isdigit((unsigned char)p[pos])) {
+                    size_t d = (size_t)(p[pos] - '0');
+                    if (val > (ECSQM_HTTP_MAX_RESP_BYTES - d) / 10U) return false;
+                    val = val * 10U + d;
+                    pos++;
+                }
+                while (pos < llen && (p[pos] == ' ' || p[pos] == '\t')) pos++;
+                if (pos != llen) return false;
+                if (*out_has_cl && *out_cl != val) return false;
+                *out_has_cl = true;
+                *out_cl = val;
             }
         }
         p = (eol < hdr_end) ? (eol + 2) : hdr_end;
     }
-    return false;
+
+    /* RFC 9112: reject responses carrying both Transfer-Encoding: chunked and Content-Length */
+    if (*out_chunked && *out_has_cl) return false;
+    return true;
 }
 
 static int native_http_post_json(
@@ -133,7 +274,8 @@ static int native_http_post_json(
     double *out_latency_ms
 ) {
     char host[128], port[16], prefix[256];
-    if (!parse_http_url(base_url, host, sizeof(host), port, sizeof(port), prefix, sizeof(prefix))) return -1;
+    bool is_ipv6 = false;
+    if (!parse_http_url(base_url, host, sizeof(host), port, sizeof(port), prefix, sizeof(prefix), &is_ipv6)) return -1;
 
 #ifdef _WIN32
     static bool wsa_ready = false;
@@ -141,6 +283,12 @@ static int native_http_post_json(
         WSADATA wd;
         if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return -1;
         wsa_ready = true;
+    }
+#else
+    static bool sigpipe_ignored = false;
+    if (!sigpipe_ignored) {
+        signal(SIGPIPE, SIG_IGN);
+        sigpipe_ignored = true;
     }
 #endif
 
@@ -156,7 +304,7 @@ static int native_http_post_json(
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
         SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        DWORD tv_ms = 120000;
+        DWORD tv_ms = 30000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
         if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) { sock = s; break; }
@@ -169,7 +317,7 @@ static int native_http_post_json(
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
         int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) continue;
-        struct timeval tv = { 120, 0 };
+        struct timeval tv = { 30, 0 };
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #ifdef SO_NOSIGPIPE
@@ -185,14 +333,13 @@ static int native_http_post_json(
 
     ecsqm_buf_t req;
     ecsqm_buf_init(&req);
-    ecsqm_buf_printf(&req,
-        "POST %s%s HTTP/1.1\r\n"
-        "Host: %s:%s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: close\r\n\r\n",
-        prefix, subpath, host, port, body_len);
-    if (!ecsqm_buf_append(&req, json_body, body_len)) {
+    bool req_ok = ecsqm_buf_printf(&req,
+        is_ipv6
+            ? "POST %s%s HTTP/1.1\r\nHost: [%s]:%s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n"
+            : "POST %s%s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        prefix, subpath, host, port, body_len) &&
+        ecsqm_buf_append(&req, json_body, body_len);
+    if (!req_ok) {
         ecsqm_buf_free(&req);
 #ifdef _WIN32
         closesocket(sock);
@@ -204,6 +351,7 @@ static int native_http_post_json(
 
     size_t sent = 0;
     while (sent < req.len) {
+        if (monotonic_ms() - t0 > ECSQM_HTTP_DEADLINE_MS) break;
         size_t chunk = req.len - sent;
 #ifdef _WIN32
         if (chunk > (size_t)INT_MAX) chunk = (size_t)INT_MAX;
@@ -233,22 +381,20 @@ static int native_http_post_json(
     ecsqm_buf_t raw;
     ecsqm_buf_init(&raw);
     char rbuf[4096];
+    bool recv_failed = false;
     while (true) {
+        if (monotonic_ms() - t0 > ECSQM_HTTP_DEADLINE_MS) { recv_failed = true; break; }
 #ifdef _WIN32
         int n = recv(sock, rbuf, sizeof(rbuf), 0);
 #else
         ssize_t n = recv(sock, rbuf, sizeof(rbuf), 0);
         if (n < 0 && errno == EINTR) continue;
 #endif
-        if (n <= 0) break;
-        if (!ecsqm_buf_append(&raw, rbuf, (size_t)n)) {
-            ecsqm_buf_free(&raw);
-#ifdef _WIN32
-            closesocket(sock);
-#else
-            close(sock);
-#endif
-            return -1;
+        if (n < 0) { recv_failed = true; break; }
+        if (n == 0) break;
+        if (raw.len + (size_t)n > ECSQM_HTTP_MAX_RESP_BYTES || !ecsqm_buf_append(&raw, rbuf, (size_t)n)) {
+            recv_failed = true;
+            break;
         }
     }
 #ifdef _WIN32
@@ -257,49 +403,89 @@ static int native_http_post_json(
     close(sock);
 #endif
     if (out_latency_ms) *out_latency_ms = monotonic_ms() - t0;
-
-    if (!raw.data || raw.len < 12 || strncmp(raw.data, "HTTP/1.", 7) != 0 || memchr(raw.data, '\0', raw.len) != NULL) {
+    if (recv_failed || !raw.data || memchr(raw.data, '\0', raw.len) != NULL) {
         ecsqm_buf_free(&raw);
         return -1;
     }
+
     const char *resp_start = raw.data;
-    int status_code = atoi(resp_start + 9);
+    size_t rem_len = raw.len;
+    int status_code = 0;
+    if (!parse_http_status_line(resp_start, rem_len, &status_code)) {
+        ecsqm_buf_free(&raw);
+        return -1;
+    }
     const char *hdr_end = strstr(resp_start, "\r\n\r\n");
     if (!hdr_end) { ecsqm_buf_free(&raw); return -1; }
-    /* Handle interim HTTP/1.1 100 Continue headers cleanly */
-    while (status_code == 100 && strncmp(hdr_end + 4, "HTTP/1.", 7) == 0) {
-        resp_start = hdr_end + 4;
-        status_code = atoi(resp_start + 9);
+
+    /* Bounds-checked interim HTTP/1.1 100-Continue skipping */
+    while (status_code == 100) {
+        const char *next_resp = hdr_end + 4;
+        size_t next_rem = raw.len - (size_t)(next_resp - raw.data);
+        if (!parse_http_status_line(next_resp, next_rem, &status_code)) {
+            ecsqm_buf_free(&raw);
+            return -1;
+        }
+        resp_start = next_resp;
         hdr_end = strstr(resp_start, "\r\n\r\n");
         if (!hdr_end) { ecsqm_buf_free(&raw); return -1; }
     }
+
+    bool is_chunked = false, has_cl = false;
+    size_t cl_val = 0;
+    if (!header_inspect_framing(resp_start, hdr_end, &is_chunked, &has_cl, &cl_val)) {
+        ecsqm_buf_free(&raw);
+        return -1;
+    }
+
     const char *bstart = hdr_end + 4;
     size_t blen = raw.len - (size_t)(bstart - raw.data);
 
-    if (header_has_chunked_te(resp_start, hdr_end)) {
+    if (is_chunked) {
         const char *cp = bstart;
         const char *cend = bstart + blen;
         bool saw_zero_chunk = false;
         while (cp < cend) {
             while (cp < cend && (*cp == ' ' || *cp == '\t')) cp++;
             if (cp >= cend || !isxdigit((unsigned char)*cp)) { ecsqm_buf_free(&raw); return -1; }
-            errno = 0;
-            char *nextp = NULL;
-            unsigned long long csz = strtoull(cp, &nextp, 16);
-            if (errno == ERANGE || !nextp || nextp == cp) { ecsqm_buf_free(&raw); return -1; }
-            while (nextp < cend && (*nextp == ' ' || *nextp == '\t')) nextp++;
-            if (nextp >= cend || (*nextp != '\r' && *nextp != ';')) { ecsqm_buf_free(&raw); return -1; }
-            const char *crlf = strstr(nextp, "\r\n");
+            /* Reject 0x / 0X prefix accepted by strtoull(..., 16) */
+            if (cp[0] == '0' && (cp + 1 < cend) && (cp[1] == 'x' || cp[1] == 'X')) {
+                ecsqm_buf_free(&raw);
+                return -1;
+            }
+            size_t csz = 0;
+            const char * hp = cp;
+            while (hp < cend && isxdigit((unsigned char)*hp)) {
+                unsigned char ch = (unsigned char)*hp++;
+                size_t d = (ch <= '9') ? (size_t)(ch - '0')
+                         : ((ch >= 'a' && ch <= 'f') ? (size_t)(10 + ch - 'a') : (size_t)(10 + ch - 'A'));
+                if (csz > (ECSQM_HTTP_MAX_RESP_BYTES - d) / 16U) { ecsqm_buf_free(&raw); return -1; }
+                csz = csz * 16U + d;
+            }
+            while (hp < cend && (*hp == ' ' || *hp == '\t')) hp++;
+            if (hp >= cend || (*hp != '\r' && *hp != ';')) { ecsqm_buf_free(&raw); return -1; }
+            const char *crlf = strstr(hp, "\r\n");
             if (!crlf || crlf > cend) { ecsqm_buf_free(&raw); return -1; }
             cp = crlf + 2;
-            if (csz == 0) { saw_zero_chunk = true; break; }
-            if (csz > (unsigned long long)(cend - cp)) { ecsqm_buf_free(&raw); return -1; }
-            if (!ecsqm_buf_append(resp_body, cp, (size_t)csz)) { ecsqm_buf_free(&raw); return -1; }
-            cp += (size_t)csz;
+            if (csz == 0) {
+                /* Final 0-size chunk must terminate cleanly with \r\n (after optional trailers) */
+                if ((size_t)(cend - cp) >= 2 && cp[0] == '\r' && cp[1] == '\n') {
+                    saw_zero_chunk = true;
+                } else if (strstr(cp, "\r\n\r\n") != NULL) {
+                    saw_zero_chunk = true;
+                }
+                break;
+            }
+            if (csz > (size_t)(cend - cp)) { ecsqm_buf_free(&raw); return -1; }
+            if (!ecsqm_buf_append(resp_body, cp, csz)) { ecsqm_buf_free(&raw); return -1; }
+            cp += csz;
             if ((size_t)(cend - cp) < 2 || cp[0] != '\r' || cp[1] != '\n') { ecsqm_buf_free(&raw); return -1; }
             cp += 2;
         }
         if (!saw_zero_chunk) { ecsqm_buf_free(&raw); return -1; }
+    } else if (has_cl) {
+        if (blen < cl_val) { ecsqm_buf_free(&raw); return -1; }
+        if (!ecsqm_buf_append(resp_body, bstart, cl_val)) { ecsqm_buf_free(&raw); return -1; }
     } else {
         if (!ecsqm_buf_append(resp_body, bstart, blen)) { ecsqm_buf_free(&raw); return -1; }
     }
@@ -318,31 +504,37 @@ static ecsqm_json_t *call_local_llm_structured(
 ) {
     ecsqm_buf_t sys_pinned;
     ecsqm_buf_init(&sys_pinned);
-    ecsqm_buf_printf(&sys_pinned,
+    if (!ecsqm_buf_printf(&sys_pinned,
         "%s\n\n[PINNED NON-DROPPABLE PROHIBITIONS]\n"
         "- Never emit machine-local file paths, private network addresses, or non-public repository names.\n"
         "- Return strictly a single valid JSON object matching the requested schema.\n"
         "[PINNED ACCEPTANCE FLOOR]\n"
         "- Base verdicts strictly on explicit preconditions, invariants, and holding conditions.",
-        sys_prompt);
+        sys_prompt)) {
+        ecsqm_buf_free(&sys_pinned);
+        return NULL;
+    }
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         ecsqm_buf_t body;
         ecsqm_buf_init(&body);
-        ecsqm_buf_puts(&body, "{\"messages\":[{\"role\":\"system\",\"content\":");
-        ecsqm_buf_append_json_str(&body, sys_pinned.data);
-        ecsqm_buf_puts(&body, "},{\"role\":\"user\",\"content\":");
-        ecsqm_buf_append_json_str(&body, user_prompt);
-        ecsqm_buf_printf(&body, "}],\"temperature\":%.3f,\"max_tokens\":%lld,\"response_format\":{\"type\":\"json_object\"}",
-                         temp, (long long)max_tokens);
-        if (model && *model) {
-            ecsqm_buf_puts(&body, ",\"model\":");
-            ecsqm_buf_append_json_str(&body, model);
+        bool bok = ecsqm_buf_puts(&body, "{\"messages\":[{\"role\":\"system\",\"content\":") &&
+                   ecsqm_buf_append_json_str(&body, sys_pinned.data) &&
+                   ecsqm_buf_puts(&body, "},{\"role\":\"user\",\"content\":") &&
+                   ecsqm_buf_append_json_str(&body, user_prompt) &&
+                   ecsqm_buf_printf(&body, "}],\"temperature\":%.3f,\"max_tokens\":%lld,\"response_format\":{\"type\":\"json_object\"}",
+                                    temp, (long long)max_tokens);
+        if (bok && model && *model) {
+            bok = ecsqm_buf_puts(&body, ",\"model\":") && ecsqm_buf_append_json_str(&body, model);
         }
-        if (attempt == 0) {
-            ecsqm_buf_puts(&body, ",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        if (bok && attempt == 0) {
+            bok = ecsqm_buf_puts(&body, ",\"chat_template_kwargs\":{\"enable_thinking\":false}");
         }
-        ecsqm_buf_puts(&body, "}");
+        if (!bok || !ecsqm_buf_puts(&body, "}")) {
+            ecsqm_buf_free(&body);
+            ecsqm_buf_free(&sys_pinned);
+            return NULL;
+        }
 
         ecsqm_buf_t resp;
         ecsqm_buf_init(&resp);
@@ -378,6 +570,17 @@ static ecsqm_json_t *call_local_llm_structured(
     return NULL;
 }
 
+/* Parse symmetric pairwise swap winner: returns 1 for option_1, 2 for option_2, 0 for tie, -1 invalid */
+static int parse_swap_option_winner(const ecsqm_json_t *ans) {
+    const char *w = ecsqm_json_get_str(ans, "winner", "");
+    if (!*w) return -1;
+    while (*w && isspace((unsigned char)*w)) w++;
+    if (strncmp(w, "option_1", 8) == 0 || strncmp(w, "Option 1", 8) == 0 || strcmp(w, "1") == 0 || strcmp(w, "A") == 0) return 1;
+    if (strncmp(w, "option_2", 8) == 0 || strncmp(w, "Option 2", 8) == 0 || strcmp(w, "2") == 0 || strcmp(w, "B") == 0) return 2;
+    if (strcmp(w, "tie") == 0 || strcmp(w, "TIE") == 0 || strcmp(w, "Tie") == 0) return 0;
+    return -1;
+}
+
 int ecsqm_cmd_local_batch_json(
     const ecsqm_json_t *payload,
     const char *output_jsonl_path,
@@ -388,6 +591,10 @@ int ecsqm_cmd_local_batch_json(
     char *err_buf,
     size_t err_cap
 ) {
+    if (!payload || !json_out) {
+        if (err_buf) snprintf(err_buf, err_cap, "NULL payload or json_out");
+        return ECSQM_EXIT_USAGE;
+    }
     if (max_concurrency < 1) {
         if (err_buf) snprintf(err_buf, err_cap, "max_concurrency must be >= 1");
         return ECSQM_EXIT_USAGE;
@@ -408,11 +615,60 @@ int ecsqm_cmd_local_batch_json(
     const char *env_url = getenv("ECSQM_LOCAL_LLM_URL");
     const char *base_url = (base_url_override && *base_url_override) ? base_url_override
                          : ((env_url && *env_url) ? env_url : "http://127.0.0.1:8080/v1");
+    char chk_h[128], chk_p[16], chk_pr[256];
+    bool chk_v6 = false;
+    if (!parse_http_url(base_url, chk_h, sizeof(chk_h), chk_p, sizeof(chk_p), chk_pr, sizeof(chk_pr), &chk_v6)) {
+        if (err_buf) snprintf(err_buf, err_cap, "Invalid or non-loopback HTTP base_url '%s'", base_url);
+        return ECSQM_EXIT_USAGE;
+    }
+
     const char *model = ecsqm_json_get_str(payload, "model", "");
     int64_t max_toks = 4096;
     double temp = 0.1;
-    (void)ecsqm_json_get_int(payload, "max_tokens", &max_toks);
-    (void)ecsqm_json_get_num(payload, "temperature", &temp);
+    if (ecsqm_json_get(payload, "max_tokens") && !ecsqm_json_get_int(payload, "max_tokens", &max_toks)) {
+        if (err_buf) snprintf(err_buf, err_cap, "max_tokens must be integer");
+        return ECSQM_EXIT_USAGE;
+    }
+    if (ecsqm_json_get(payload, "temperature") && !ecsqm_json_get_num(payload, "temperature", &temp)) {
+        if (err_buf) snprintf(err_buf, err_cap, "temperature must be finite number");
+        return ECSQM_EXIT_USAGE;
+    }
+    if (max_toks < 16 || max_toks > 131072 || !isfinite(temp) || temp < 0.0 || temp > 2.0) {
+        if (err_buf) snprintf(err_buf, err_cap, "max_tokens [16..131072] or temperature [0..2] out of range");
+        return ECSQM_EXIT_USAGE;
+    }
+
+    size_t tot = items->u.arr.count;
+    if (tot > SIZE_MAX / (2 * sizeof(double))) return ECSQM_EXIT_USAGE;
+
+    /* Up-front structural & duplicate item_id validation */
+    for (size_t i = 0; i < tot; ++i) {
+        const ecsqm_json_t *it = items->u.arr.items[i];
+        if (!it || it->kind != ECSQM_JSON_OBJ) {
+            if (err_buf) snprintf(err_buf, err_cap, "items[%zu] must be a JSON object", i);
+            return ECSQM_EXIT_USAGE;
+        }
+        const ecsqm_json_t *idv = ecsqm_json_get(it, "item_id");
+        if (idv && (idv->kind != ECSQM_JSON_STR || idv->u.s.len == 0)) {
+            if (err_buf) snprintf(err_buf, err_cap, "items[%zu].item_id must be a non-empty string", i);
+            return ECSQM_EXIT_USAGE;
+        }
+        if (idv) {
+            for (size_t j = 0; j < i; ++j) {
+                const char *prev_id = ecsqm_json_get_str(items->u.arr.items[j], "item_id", "");
+                if (*prev_id && strcmp(prev_id, idv->u.s.ptr) == 0) {
+                    if (err_buf) snprintf(err_buf, err_cap, "Duplicate item_id '%s' in local-batch", idv->u.s.ptr);
+                    return ECSQM_EXIT_USAGE;
+                }
+            }
+        }
+    }
+
+    bool out_existed = false;
+    if (output_jsonl_path && *output_jsonl_path) {
+        FILE *fp = fopen(output_jsonl_path, "rb");
+        if (fp) { out_existed = true; fclose(fp); }
+    }
 
     ecsqm_json_t *done_map = NULL;
     if (!ecsqm_wal_checkpoint_load_map(ledger_path, batch_id, &done_map)) {
@@ -420,7 +676,7 @@ int ecsqm_cmd_local_batch_json(
         return ECSQM_EXIT_FAIL;
     }
 
-    size_t tot = items->u.arr.count, resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0, swap_flips = 0;
+    size_t resumed = 0, executed = 0, qa_cnt = 0, qa_pass = 0, n_lat = 0, swap_flips = 0;
     double *lats = (double *)calloc(tot * 2 + 1, sizeof(double));
     if (!lats) { ecsqm_json_free(done_map); return ECSQM_EXIT_FAIL; }
 
@@ -440,6 +696,18 @@ int ecsqm_cmd_local_batch_json(
                 int64_t pp = 0;
                 if (ecsqm_json_get_int(cached, "primary_pass", &pp) && pp == 1) qa_pass++;
             }
+            if (output_jsonl_path && *output_jsonl_path && !out_existed) {
+                ecsqm_buf_t cbuf;
+                ecsqm_buf_init(&cbuf);
+                bool cok = ecsqm_json_dump_canonical(cached, &cbuf, false) && ecsqm_buf_puts(&cbuf, "\n") &&
+                           ecsqm_write_file_atomic_or_append(output_jsonl_path, cbuf.data, cbuf.len, true, false);
+                ecsqm_buf_free(&cbuf);
+                if (!cok) {
+                    ecsqm_json_free(done_map); free(lats);
+                    if (err_buf) snprintf(err_buf, err_cap, "Failed writing resumed item to '%s'", output_jsonl_path);
+                    return ECSQM_EXIT_FAIL;
+                }
+            }
             continue;
         }
 
@@ -448,105 +716,114 @@ int ecsqm_cmd_local_batch_json(
         const char *cand = ecsqm_json_get_str(it, "candidate_response", "");
         const char *cand_b = ecsqm_json_get_str(it, "baseline_response", "");
 
-        ecsqm_buf_t up;
-        ecsqm_buf_init(&up);
-        if (do_swap && *cand_b) {
-            ecsqm_buf_printf(&up,
-                "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
-                "Respond ONLY with JSON: {\"primary_pass\": 1 if Option 1 strictly beats or matches Option 2 else 0, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
-                scen, rub, cand, cand_b);
-        } else {
-            ecsqm_buf_printf(&up,
-                "Scenario:\n%s\n\nRubric:\n%s\n\nCandidate Specification:\n%s\n\n"
-                "Respond ONLY with JSON: {\"primary_pass\": 0 or 1, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
-                scen, rub, cand);
-        }
-
-        double lat = 0.0;
-        ecsqm_json_t *ans = call_local_llm_structured(
-            base_url, model, max_toks, temp,
-            "You are an Epistemic QA Primary Evaluator.", up.data, &lat);
-        ecsqm_buf_free(&up);
-        if (!ans) {
-            ecsqm_json_free(done_map); free(lats);
-            if (err_buf) snprintf(err_buf, err_cap, "Local LLM HTTP call failed on item '%s' at %s", iid, base_url);
-            return ECSQM_EXIT_FAIL;
-        }
-
         int64_t ppass = -1, cbp = -1;
-        bool has_pp = ecsqm_json_get_int(ans, "primary_pass", &ppass) && (ppass == 0 || ppass == 1);
-        bool pb_bool = false;
-        if (!has_pp && ecsqm_json_get_bool_strict(ans, "primary_pass", &pb_bool)) {
-            ppass = pb_bool ? 1 : 0;
-            has_pp = true;
-        }
-        bool has_cbp = ecsqm_json_get_int(ans, "confidence_bp", &cbp) && cbp >= 0 && cbp <= 10000;
-        if (!has_pp || !has_cbp) {
-            ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
-            if (err_buf) snprintf(err_buf, err_cap, "LLM response on item '%s' missing valid primary_pass {0,1} or confidence_bp [0..10000]", iid);
-            return ECSQM_EXIT_FAIL;
-        }
-
         bool pos_consistent = true;
+        double item_total_lat = 0.0;
+        ecsqm_json_t *ans = NULL;
+
         if (do_swap && *cand_b) {
-            ecsqm_buf_t up_ba;
+            /* Symmetric bidirectional A/B & B/A evaluation: neutralizes constant-Option-1 positional sycophancy */
+            ecsqm_buf_t up_ab, up_ba;
+            ecsqm_buf_init(&up_ab);
             ecsqm_buf_init(&up_ba);
+            ecsqm_buf_printf(&up_ab,
+                "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
+                "Respond ONLY with JSON: {\"winner\": \"option_1\" or \"option_2\" or \"tie\", \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                scen, rub, cand, cand_b);
             ecsqm_buf_printf(&up_ba,
                 "Scenario:\n%s\n\nRubric:\n%s\n\nOption 1:\n%s\n\nOption 2:\n%s\n\n"
-                "Respond ONLY with JSON: {\"primary_pass\": 1 if Option 2 strictly beats or matches Option 1 else 0, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                "Respond ONLY with JSON: {\"winner\": \"option_1\" or \"option_2\" or \"tie\", \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
                 scen, rub, cand_b, cand);
-            double lat_ba = 0.0;
-            ecsqm_json_t *ans_ba = call_local_llm_structured(
-                base_url, model, max_toks, temp,
-                "You are an Epistemic QA Primary Evaluator.", up_ba.data, &lat_ba);
+
+            double lat_ab = 0.0, lat_ba = 0.0;
+            ans = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up_ab.data, &lat_ab);
+            ecsqm_buf_free(&up_ab);
+            if (!ans) {
+                ecsqm_buf_free(&up_ba); ecsqm_json_free(done_map); free(lats);
+                if (err_buf) snprintf(err_buf, err_cap, "Local LLM HTTP call failed on item '%s' at %s", iid, base_url);
+                return ECSQM_EXIT_FAIL;
+            }
+            ecsqm_json_t *ans_ba = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up_ba.data, &lat_ba);
             ecsqm_buf_free(&up_ba);
             if (!ans_ba) {
                 ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Local LLM reverse position-swap call failed on item '%s'", iid);
                 return ECSQM_EXIT_FAIL;
             }
-            int64_t ppass_ba = -1;
-            bool ok_ba = ecsqm_json_get_int(ans_ba, "primary_pass", &ppass_ba) && (ppass_ba == 0 || ppass_ba == 1);
-            if (!ok_ba && ecsqm_json_get_bool_strict(ans_ba, "primary_pass", &pb_bool)) {
-                ppass_ba = pb_bool ? 1 : 0;
-                ok_ba = true;
-            }
+
+            int w_ab = parse_swap_option_winner(ans);
+            int w_ba = parse_swap_option_winner(ans_ba);
+            bool has_cbp = ecsqm_json_get_int(ans, "confidence_bp", &cbp) && cbp >= 0 && cbp <= 10000;
             ecsqm_json_free(ans_ba);
-            if (!ok_ba) {
+            if (w_ab < 0 || w_ba < 0 || !has_cbp) {
                 ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                if (err_buf) snprintf(err_buf, err_cap, "Invalid winner or confidence_bp in position_swap response on '%s'", iid);
                 return ECSQM_EXIT_FAIL;
             }
+
+            if (lat_ab > 0.0) lats[n_lat++] = lat_ab;
             if (lat_ba > 0.0) lats[n_lat++] = lat_ba;
-            if (ppass != ppass_ba) {
+            item_total_lat = lat_ab + lat_ba;
+
+            bool same_judgment = ((w_ab == 1 && w_ba == 2) || (w_ab == 2 && w_ba == 1) || (w_ab == 0 && w_ba == 0));
+            if (!same_judgment) {
                 pos_consistent = false;
-                ppass = 0; /* Neutralize inconsistent position-flip verdict fail-closed */
+                ppass = 0;
                 swap_flips++;
+            } else {
+                ppass = (w_ab == 1 || w_ab == 0) ? 1 : 0;
             }
+        } else {
+            ecsqm_buf_t up;
+            ecsqm_buf_init(&up);
+            ecsqm_buf_printf(&up,
+                "Scenario:\n%s\n\nRubric:\n%s\n\nCandidate Specification:\n%s\n\n"
+                "Respond ONLY with JSON: {\"primary_pass\": 0 or 1, \"confidence_bp\": 0..10000, \"rationale\": \"<max 180 chars>\"}",
+                scen, rub, cand);
+            double lat = 0.0;
+            ans = call_local_llm_structured(base_url, model, max_toks, temp, "You are an Epistemic QA Primary Evaluator.", up.data, &lat);
+            ecsqm_buf_free(&up);
+            if (!ans) {
+                ecsqm_json_free(done_map); free(lats);
+                if (err_buf) snprintf(err_buf, err_cap, "Local LLM HTTP call failed on item '%s' at %s", iid, base_url);
+                return ECSQM_EXIT_FAIL;
+            }
+            bool has_pp = ecsqm_json_get_int(ans, "primary_pass", &ppass) && (ppass == 0 || ppass == 1);
+            bool pb_bool = false;
+            if (!has_pp && ecsqm_json_get_bool_strict(ans, "primary_pass", &pb_bool)) {
+                ppass = pb_bool ? 1 : 0;
+                has_pp = true;
+            }
+            bool has_cbp = ecsqm_json_get_int(ans, "confidence_bp", &cbp) && cbp >= 0 && cbp <= 10000;
+            if (!has_pp || !has_cbp) {
+                ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
+                if (err_buf) snprintf(err_buf, err_cap, "LLM response on item '%s' missing valid primary_pass {0,1} or confidence_bp [0..10000]", iid);
+                return ECSQM_EXIT_FAIL;
+            }
+            if (lat > 0.0) lats[n_lat++] = lat;
+            item_total_lat = lat;
         }
 
         const char *rat = ecsqm_json_get_str(ans, "rationale", "");
         qa_cnt++;
         if (ppass == 1) qa_pass++;
-        if (lat > 0.0) lats[n_lat++] = lat;
         executed++;
 
         ecsqm_buf_t rec;
         ecsqm_buf_init(&rec);
-        ecsqm_buf_puts(&rec, "{\"batch_id\":"); ecsqm_buf_append_json_str(&rec, batch_id);
-        ecsqm_buf_puts(&rec, ",\"item_id\":"); ecsqm_buf_append_json_str(&rec, iid);
-        ecsqm_buf_printf(&rec, ",\"kind\":\"qa_eval\",\"primary_pass\":%lld,\"position_consistent\":%s,\"confidence_bp\":%lld,\"latency_ms\":%.3f,\"rationale\":",
-                         (long long)ppass, pos_consistent ? "true" : "false", (long long)cbp, lat);
-        ecsqm_buf_append_json_str(&rec, rat);
-        ecsqm_buf_puts(&rec, "}");
-
-        if (!ecsqm_wal_checkpoint_put(ledger_path, batch_id, iid, rec.data)) {
+        bool rok = ecsqm_buf_puts(&rec, "{\"batch_id\":") && ecsqm_buf_append_json_str(&rec, batch_id) &&
+                   ecsqm_buf_puts(&rec, ",\"item_id\":") && ecsqm_buf_append_json_str(&rec, iid) &&
+                   ecsqm_buf_printf(&rec, ",\"kind\":\"qa_eval\",\"primary_pass\":%lld,\"position_consistent\":%s,\"confidence_bp\":%lld,\"latency_ms\":%.3f,\"rationale\":",
+                                    (long long)ppass, pos_consistent ? "true" : "false", (long long)cbp, item_total_lat) &&
+                   ecsqm_buf_append_json_str(&rec, rat) &&
+                   ecsqm_buf_puts(&rec, "}");
+        if (!rok || !ecsqm_wal_checkpoint_put(ledger_path, batch_id, iid, rec.data)) {
             ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
             if (err_buf) snprintf(err_buf, err_cap, "Failed persisting WAL checkpoint for item '%s'", iid);
             return ECSQM_EXIT_FAIL;
         }
         if (output_jsonl_path && *output_jsonl_path) {
-            ecsqm_buf_puts(&rec, "\n");
-            if (!ecsqm_write_file_atomic_or_append(output_jsonl_path, rec.data, rec.len, true, false)) {
+            if (!ecsqm_buf_puts(&rec, "\n") || !ecsqm_write_file_atomic_or_append(output_jsonl_path, rec.data, rec.len, true, false)) {
                 ecsqm_buf_free(&rec); ecsqm_json_free(ans); ecsqm_json_free(done_map); free(lats);
                 if (err_buf) snprintf(err_buf, err_cap, "Failed appending output JSONL '%s'", output_jsonl_path);
                 return ECSQM_EXIT_FAIL;
@@ -568,15 +845,16 @@ int ecsqm_cmd_local_batch_json(
     double cs_cv = (mean_l > 1e-9 && n_lat > 1) ? (sd_l / mean_l) : 1.0;
     free(lats);
 
-    ecsqm_buf_puts(json_out, "{\"verdict\":\"BATCH_COMPLETED\",\"batch_id\":");
-    ecsqm_buf_append_json_str(json_out, batch_id);
-    ecsqm_buf_printf(json_out,
-        ",\"total_items\":%zu,\"executed_now\":%zu,\"resumed_from_checkpoint\":%zu,"
-        "\"effective_concurrency\":1,\"position_swap_flips\":%zu,"
-        "\"qa_eval_count\":%zu,\"qa_eval_primary_pass_rate\":%.5f,"
-        "\"empirical_mean_latency_ms\":%.3f,\"empirical_service_cv_cs\":%.5f}",
-        tot, executed, resumed, swap_flips, qa_cnt, qa_cnt ? ((double)qa_pass / (double)qa_cnt) : 0.0, mean_l, cs_cv);
-    return ECSQM_EXIT_OK;
+    bool eok = ecsqm_buf_puts(json_out, "{\"verdict\":\"BATCH_COMPLETED\",\"batch_id\":") &&
+               ecsqm_buf_append_json_str(json_out, batch_id) &&
+               ecsqm_buf_printf(json_out,
+                   ",\"total_items\":%zu,\"executed_now\":%zu,\"resumed_from_checkpoint\":%zu,"
+                   "\"effective_concurrency\":1,\"position_swap_flips\":%zu,"
+                   "\"qa_eval_count\":%zu,\"qa_eval_primary_pass_rate\":%.5f,"
+                   "\"empirical_mean_latency_ms\":%.3f,\"empirical_service_cv_cs\":%.5f}",
+                   tot, executed, resumed, swap_flips, qa_cnt,
+                   qa_cnt ? ((double)qa_pass / (double)qa_cnt) : 0.0, mean_l, cs_cv);
+    return eok ? ECSQM_EXIT_OK : ECSQM_EXIT_FAIL;
 }
 
 /* ---------------- Canonical `ecsqm.report.v1` CLI Envelope & Argument Dispatcher ---------------- */
@@ -586,7 +864,10 @@ static int emit_cli_envelope(const char *cmd, int exit_code, const char *result_
     if (as_json) {
         ecsqm_buf_t cb;
         ecsqm_buf_init(&cb);
-        ecsqm_buf_append_json_str(&cb, cmd ? cmd : "unknown");
+        if (!ecsqm_buf_append_json_str(&cb, cmd ? cmd : "unknown")) {
+            ecsqm_buf_free(&cb);
+            return ECSQM_EXIT_FAIL;
+        }
         printf("{\n"
                "  \"schema_version\": \"%s\",\n"
                "  \"engine_version\": \"%s\",\n"
@@ -599,11 +880,14 @@ static int emit_cli_envelope(const char *cmd, int exit_code, const char *result_
                "    \"Economic test-stopping (EVSI) must never override statutory or life-safety minimum verification floors.\"\n"
                "  ]\n"
                "}\n",
-               ECSQM_SCHEMA_VERSION, ECSQM_VERSION, cb.data ? cb.data : "\"unknown\"", exit_code, safe_res);
+               ECSQM_SCHEMA_VERSION, ECSQM_VERSION, cb.data, exit_code, safe_res);
         ecsqm_buf_free(&cb);
     } else {
         printf("[ecsqm %s] command=%s exit_code=%d\n%s\n",
                ECSQM_VERSION, cmd ? cmd : "unknown", exit_code, safe_res);
+    }
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        return ECSQM_EXIT_FAIL;
     }
     return exit_code;
 }
@@ -616,7 +900,8 @@ static int emit_cli_error_code(const char *cmd, int code, const char *msg) {
     ecsqm_buf_printf(&b, ",\"exit_code\":%d,\"error\":", code);
     ecsqm_buf_append_json_str(&b, msg ? msg : "Usage or runtime error");
     ecsqm_buf_puts(&b, "}\n");
-    fputs(b.data ? b.data : "", stderr);
+    fputs(b.data ? b.data : "{\"error\":\"oom\"}\n", stderr);
+    fflush(stderr);
     ecsqm_buf_free(&b);
     return code;
 }
@@ -633,7 +918,7 @@ static ecsqm_json_t *load_json_arg(const char *path, char *err_buf, size_t err_c
     size_t flen = 0;
     char *raw = ecsqm_read_file_utf8(path, &flen);
     if (!raw) {
-        snprintf(err_buf, err_cap, "Could not open input file '%s'", path);
+        snprintf(err_buf, err_cap, "Could not open valid UTF-8 input file '%s'", path);
         return NULL;
     }
     ecsqm_json_t *doc = ecsqm_json_parse(raw, flen, false, err_buf, err_cap);
@@ -646,15 +931,25 @@ static ecsqm_json_t *load_json_arg(const char *path, char *err_buf, size_t err_c
     return doc;
 }
 
+static void print_cli_help(void) {
+    printf("ecsqm %s — Epistemic & Control-Theoretic Swarm Quality Management Native C11 CLI\n"
+           "Subcommands:\n"
+           "  control-gate | oracle-audit | calibrate-judge | g-theory | three-arm-gate\n"
+           "  assurance-case <evaluate|revoke> | synthesize | local-batch | release-econ\n"
+           "  drift-guard <aci|msprt|slo> | causal-did | postmortem-odc | self-improvement\n"
+           "  kb-portfolio | sanitize-check\n", ECSQM_VERSION);
+}
+
 int ecsqm_cli_main(int argc, char **argv) {
-    if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        printf("ecsqm %s — Epistemic & Control-Theoretic Swarm Quality Management Native C11 CLI\n"
-               "Subcommands:\n"
-               "  control-gate | oracle-audit | calibrate-judge | g-theory | three-arm-gate\n"
-               "  assurance-case <evaluate|revoke> | synthesize | local-batch | release-econ\n"
-               "  drift-guard <aci|msprt|slo> | causal-did | postmortem-odc | self-improvement\n"
-               "  kb-portfolio | sanitize-check\n", ECSQM_VERSION);
-        return (argc < 2) ? ECSQM_EXIT_USAGE : ECSQM_EXIT_OK;
+    if (argc < 2) {
+        print_cli_help();
+        return ECSQM_EXIT_USAGE;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_cli_help();
+            return ECSQM_EXIT_OK;
+        }
     }
     if (strcmp(argv[1], "--version") == 0) {
         printf("ecsqm %s\n", ECSQM_VERSION);
@@ -701,6 +996,7 @@ int ecsqm_cli_main(int argc, char **argv) {
             if (i + 1 >= argc) { free((void *)falsify_ids); return emit_cli_error(sub, "Missing value for --falsify"); }
             if (falsify_n == falsify_cap) {
                 size_t nc = falsify_cap ? falsify_cap * 2 : 16;
+                if (nc < falsify_cap || nc > SIZE_MAX / sizeof(const char *)) { free((void *)falsify_ids); return emit_cli_error(sub, "Out of memory"); }
                 const char **nf = (const char **)realloc((void *)falsify_ids, nc * sizeof(const char *));
                 if (!nf) { free((void *)falsify_ids); return emit_cli_error(sub, "Out of memory"); }
                 falsify_ids = nf;
@@ -722,6 +1018,14 @@ int ecsqm_cli_main(int argc, char **argv) {
         }
     }
 
+    bool allows_pos_arg = (strcmp(sub, "assurance-case") == 0 || strcmp(sub, "drift-guard") == 0);
+    if (*pos_arg && !allows_pos_arg) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Unexpected positional argument '%s' for subcommand '%s'", pos_arg, sub);
+        free((void *)falsify_ids);
+        return emit_cli_error(sub, msg);
+    }
+
     ecsqm_buf_t out;
     ecsqm_buf_init(&out);
     char err[256] = "";
@@ -734,11 +1038,27 @@ int ecsqm_cli_main(int argc, char **argv) {
     } else if (strcmp(sub, "kb-portfolio") == 0) {
         rc = ecsqm_cmd_kb_portfolio_json(entries_p, relations_p, problem_s, industry_s, lifecycle_s, purpose_s, limit, sankai_p, budget, &out, err, sizeof(err));
     } else {
+        if (strcmp(sub, "assurance-case") == 0) {
+            if (strcmp(pos_arg, "evaluate") != 0 && strcmp(pos_arg, "revoke") != 0) {
+                free((void *)falsify_ids);
+                ecsqm_buf_free(&out);
+                return emit_cli_error(sub, "assurance-case requires 'evaluate' or 'revoke'");
+            }
+            snprintf(cmd_label, sizeof(cmd_label), "assurance-case:%s", pos_arg);
+        } else if (strcmp(sub, "drift-guard") == 0) {
+            if (strcmp(pos_arg, "aci") != 0 && strcmp(pos_arg, "msprt") != 0 && strcmp(pos_arg, "slo") != 0) {
+                free((void *)falsify_ids);
+                ecsqm_buf_free(&out);
+                return emit_cli_error(sub, "drift-guard requires mode 'aci', 'msprt', or 'slo'");
+            }
+            snprintf(cmd_label, sizeof(cmd_label), "drift-guard:%s", pos_arg);
+        }
+
         ecsqm_json_t *doc = load_json_arg(input_path, err, sizeof(err));
         if (!doc) {
             free((void *)falsify_ids);
             ecsqm_buf_free(&out);
-            return emit_cli_error(sub, err);
+            return emit_cli_error(cmd_label, err);
         }
         if (strcmp(sub, "control-gate") == 0) rc = ecsqm_cmd_control_gate_json(doc, &out, err, sizeof(err));
         else if (strcmp(sub, "oracle-audit") == 0) rc = ecsqm_cmd_oracle_audit_json(doc, &out, err, sizeof(err));
@@ -747,18 +1067,11 @@ int ecsqm_cli_main(int argc, char **argv) {
         else if (strcmp(sub, "three-arm-gate") == 0) rc = ecsqm_cmd_three_arm_gate_json(doc, &out, err, sizeof(err));
         else if (strcmp(sub, "assurance-case") == 0) {
             bool is_rev = (strcmp(pos_arg, "revoke") == 0);
-            if (!is_rev && strcmp(pos_arg, "evaluate") != 0) {
-                snprintf(err, sizeof(err), "assurance-case requires 'evaluate' or 'revoke'");
-                rc = ECSQM_EXIT_USAGE;
-            } else {
-                snprintf(cmd_label, sizeof(cmd_label), "assurance-case:%s", pos_arg);
-                rc = ecsqm_cmd_assurance_case_json(doc, is_rev, falsify_ids, falsify_n, incident_ref, journal_p, &out, err, sizeof(err));
-            }
+            rc = ecsqm_cmd_assurance_case_json(doc, is_rev, falsify_ids, falsify_n, incident_ref, journal_p, &out, err, sizeof(err));
         }
         else if (strcmp(sub, "synthesize") == 0) rc = ecsqm_cmd_synthesize_json(doc, &out, err, sizeof(err));
         else if (strcmp(sub, "release-econ") == 0) rc = ecsqm_cmd_release_econ_json(doc, &out, err, sizeof(err));
         else if (strcmp(sub, "drift-guard") == 0) {
-            snprintf(cmd_label, sizeof(cmd_label), "drift-guard:%s", pos_arg);
             rc = ecsqm_cmd_drift_guard_json(pos_arg, doc, &out, err, sizeof(err));
         }
         else if (strcmp(sub, "causal-did") == 0) rc = ecsqm_cmd_causal_did_json(doc, &out, err, sizeof(err));

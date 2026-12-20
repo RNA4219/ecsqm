@@ -2,8 +2,10 @@
  * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
  *
- * Bounds-Checked Recursive-Descent JSON Parser, Duplicate-Key & Float/NaN Rejector,
- * Canonical Lexicographic JSON Serializer, and Stage 0 Strict Rational Metric Contracts.
+ * Hardened Bounds-Checked Recursive-Descent JSON Parser (RFC 8259 / RFC 3629),
+ * O(K log K) Duplicate-Key & Float/NaN Rejector, Locale-Independent Canonical
+ * Lexicographic JSON Serializer, Stage 0 Strict Rational Metric Contracts, and
+ * Prompt-Injection-Safe O(N) LLM JSON Extractor.
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
@@ -14,6 +16,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +24,7 @@
 #include <time.h>
 
 #define ECSQM_JSON_MAX_DEPTH 64
+#define ECSQM_JSON_MAX_NUM_LEN 4096
 
 typedef struct {
     const char *src;
@@ -48,9 +52,13 @@ static void jp_skip_ws(json_parser_t *p) {
     }
 }
 
-static ecsqm_json_t *json_alloc(ecsqm_json_kind_t k) {
+static ecsqm_json_t *json_alloc_or_err(json_parser_t *p, ecsqm_json_kind_t k) {
     ecsqm_json_t *v = (ecsqm_json_t *)calloc(1, sizeof(ecsqm_json_t));
-    if (v) v->kind = k;
+    if (!v) {
+        if (p) jp_set_err(p, "Out of memory allocating JSON node");
+        return NULL;
+    }
+    v->kind = k;
     return v;
 }
 
@@ -74,7 +82,6 @@ void ecsqm_json_free(ecsqm_json_t *v) {
 }
 
 static bool append_utf8_codepoint(ecsqm_buf_t *b, uint32_t cp) {
-    /* Reject embedded NUL and unpaired UTF-16 surrogates (RFC 3629 / RFC 8259) */
     if (cp == 0U || (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU) return false;
     unsigned char u[4];
     if (cp <= 0x7FU) {
@@ -112,7 +119,10 @@ static char *jp_parse_raw_string(json_parser_t *p, size_t *out_len) {
     p->pos++;
     ecsqm_buf_t b;
     ecsqm_buf_init(&b);
-    if (!ecsqm_buf_reserve(&b, 16)) return NULL;
+    if (!ecsqm_buf_reserve(&b, 16)) {
+        jp_set_err(p, "Out of memory");
+        return NULL;
+    }
     b.data[0] = '\0';
 
     while (p->pos < p->len) {
@@ -156,14 +166,14 @@ static char *jp_parse_raw_string(json_parser_t *p, size_t *out_len) {
                         ecsqm_buf_free(&b);
                         return NULL;
                     }
-                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    uint32_t cp = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) | ((uint32_t)h2 << 4) | (uint32_t)h3;
                     p->pos += 4;
                     if (cp >= 0xD800U && cp <= 0xDBFFU && p->pos + 6 <= p->len &&
                         p->src[p->pos] == '\\' && p->src[p->pos + 1] == 'u') {
                         int l0 = hex_val(p->src[p->pos + 2]), l1 = hex_val(p->src[p->pos + 3]);
                         int l2 = hex_val(p->src[p->pos + 4]), l3 = hex_val(p->src[p->pos + 5]);
                         if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
-                            uint32_t low = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                            uint32_t low = ((uint32_t)l0 << 12) | ((uint32_t)l1 << 8) | ((uint32_t)l2 << 4) | (uint32_t)l3;
                             if (low >= 0xDC00U && low <= 0xDFFFU) {
                                 cp = 0x10000U + (((cp - 0xD800U) << 10) | (low - 0xDC00U));
                                 p->pos += 6;
@@ -188,10 +198,38 @@ static char *jp_parse_raw_string(json_parser_t *p, size_t *out_len) {
                 ecsqm_buf_free(&b);
                 return NULL;
             }
-        } else {
+        } else if (c < 0x80U) {
             char ch = (char)c;
             if (!ecsqm_buf_append(&b, &ch, 1)) {
                 jp_set_err(p, "Out of memory appending JSON character");
+                ecsqm_buf_free(&b);
+                return NULL;
+            }
+        } else {
+            /* Strict RFC 3629 multi-byte UTF-8 sequence validation inside JSON string */
+            size_t seq_len = 0;
+            if (c >= 0xC2U && c <= 0xDFU) seq_len = 2;
+            else if (c >= 0xE0U && c <= 0xEFU) seq_len = 3;
+            else if (c >= 0xF0U && c <= 0xF4U) seq_len = 4;
+            else {
+                jp_set_err(p, "Invalid UTF-8 lead byte in JSON string");
+                ecsqm_buf_free(&b);
+                return NULL;
+            }
+            if (p->pos + (seq_len - 1) > p->len) {
+                jp_set_err(p, "Truncated multi-byte UTF-8 sequence in JSON string");
+                ecsqm_buf_free(&b);
+                return NULL;
+            }
+            const char *seq_ptr = p->src + (p->pos - 1);
+            if (!ecsqm_utf8_validate(seq_ptr, seq_len, true)) {
+                jp_set_err(p, "Malformed or surrogate UTF-8 sequence in JSON string");
+                ecsqm_buf_free(&b);
+                return NULL;
+            }
+            p->pos += (seq_len - 1);
+            if (!ecsqm_buf_append(&b, seq_ptr, seq_len)) {
+                jp_set_err(p, "Out of memory appending UTF-8 JSON character");
                 ecsqm_buf_free(&b);
                 return NULL;
             }
@@ -211,6 +249,7 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
         jp_set_err(p, "NON_INTEGER_NUMBER_OR_CONSTANT rejected");
         return NULL;
     }
+    bool has_nonzero = false;
     if (p->src[p->pos] == '0') {
         p->pos++;
         if (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) {
@@ -218,7 +257,10 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
             return NULL;
         }
     } else {
-        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) {
+            if (p->src[p->pos] != '0') has_nonzero = true;
+            p->pos++;
+        }
     }
 
     bool is_float = false;
@@ -229,7 +271,10 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
             jp_set_err(p, "Malformed decimal fraction");
             return NULL;
         }
-        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) {
+            if (p->src[p->pos] != '0') has_nonzero = true;
+            p->pos++;
+        }
     }
     if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
         is_float = true;
@@ -243,27 +288,50 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
     }
 
     size_t nlen = p->pos - start;
-    char tmp[128];
-    if (nlen >= sizeof(tmp)) {
+    if (nlen == 0 || nlen > ECSQM_JSON_MAX_NUM_LEN) {
         jp_set_err(p, "JSON numeric literal too long");
         return NULL;
+    }
+
+    char stack_tmp[128];
+    char *heap_tmp = NULL;
+    char *tmp = stack_tmp;
+    if (nlen >= sizeof(stack_tmp)) {
+        heap_tmp = (char *)malloc(nlen + 1);
+        if (!heap_tmp) {
+            jp_set_err(p, "Out of memory");
+            return NULL;
+        }
+        tmp = heap_tmp;
     }
     memcpy(tmp, p->src + start, nlen);
     tmp[nlen] = '\0';
 
     if (is_float) {
         if (p->strict_int) {
+            free(heap_tmp);
             jp_set_err(p, "NON_INTEGER_NUMBER_OR_CONSTANT rejected by strict rational contract");
             return NULL;
+        }
+        /* Locale-safe decimal separator normalization */
+        struct lconv *lc = localeconv();
+        char dec_pt = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
+        if (dec_pt != '.') {
+            for (size_t i = 0; i < nlen; ++i) {
+                if (tmp[i] == '.') tmp[i] = dec_pt;
+            }
         }
         errno = 0;
         char *endp = NULL;
         double d = strtod(tmp, &endp);
-        if (!isfinite(d) || d == HUGE_VAL || d == -HUGE_VAL || endp != tmp + nlen) {
-            jp_set_err(p, "Non-finite float rejected");
+        bool underflow_to_zero = (has_nonzero && d == 0.0 && errno == ERANGE);
+        if (!isfinite(d) || d == HUGE_VAL || d == -HUGE_VAL || underflow_to_zero || endp != tmp + nlen) {
+            free(heap_tmp);
+            jp_set_err(p, "Out-of-range or non-finite float rejected");
             return NULL;
         }
-        ecsqm_json_t *v = json_alloc(ECSQM_JSON_FLOAT);
+        free(heap_tmp);
+        ecsqm_json_t *v = json_alloc_or_err(p, ECSQM_JSON_FLOAT);
         if (v) v->u.f = d;
         return v;
     }
@@ -271,13 +339,22 @@ static ecsqm_json_t *jp_parse_number(json_parser_t *p) {
     errno = 0;
     char *endp = NULL;
     long long iv = strtoll(tmp, &endp, 10);
-    if (errno == ERANGE || endp != tmp + nlen) {
+    if (errno == ERANGE || endp != tmp + nlen || iv < (long long)INT64_MIN || iv > (long long)INT64_MAX) {
+        free(heap_tmp);
         jp_set_err(p, "Integer literal overflow");
         return NULL;
     }
-    ecsqm_json_t *v = json_alloc(ECSQM_JSON_INT);
+    free(heap_tmp);
+    ecsqm_json_t *v = json_alloc_or_err(p, ECSQM_JSON_INT);
     if (v) v->u.i = (int64_t)iv;
     return v;
+}
+
+static int cmp_kv_ptrs(const void *a, const void *b) {
+    const ecsqm_json_kv_t *ka = *(const ecsqm_json_kv_t *const *)a;
+    const ecsqm_json_kv_t *kb = *(const ecsqm_json_kv_t *const *)b;
+    if (!ka->key || !kb->key) return (ka->key != NULL) - (kb->key != NULL);
+    return strcmp(ka->key, kb->key);
 }
 
 static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
@@ -295,7 +372,7 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
         size_t slen = 0;
         char *s = jp_parse_raw_string(p, &slen);
         if (!s) return NULL;
-        ecsqm_json_t *v = json_alloc(ECSQM_JSON_STR);
+        ecsqm_json_t *v = json_alloc_or_err(p, ECSQM_JSON_STR);
         if (!v) { free(s); return NULL; }
         v->u.s.ptr = s;
         v->u.s.len = slen;
@@ -303,7 +380,7 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
     }
     if (c == '{') {
         p->pos++;
-        ecsqm_json_t *obj = json_alloc(ECSQM_JSON_OBJ);
+        ecsqm_json_t *obj = json_alloc_or_err(p, ECSQM_JSON_OBJ);
         if (!obj) return NULL;
         jp_skip_ws(p);
         if (p->pos < p->len && p->src[p->pos] == '}') {
@@ -316,13 +393,15 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
             char *key = jp_parse_raw_string(p, &klen);
             if (!key) { ecsqm_json_free(obj); return NULL; }
 
-            /* Always reject duplicate keys deterministically! */
-            for (size_t i = 0; i < obj->u.obj.count; ++i) {
-                if (strcmp(obj->u.obj.pairs[i].key, key) == 0) {
-                    jp_set_err(p, "DUPLICATE_JSON_KEY rejected");
-                    free(key);
-                    ecsqm_json_free(obj);
-                    return NULL;
+            /* Fast inline duplicate check for small objects (< 16 keys); O(K log K) sort check on close for large objects */
+            if (obj->u.obj.count < 16) {
+                for (size_t i = 0; i < obj->u.obj.count; ++i) {
+                    if (strcmp(obj->u.obj.pairs[i].key, key) == 0) {
+                        jp_set_err(p, "DUPLICATE_JSON_KEY rejected");
+                        free(key);
+                        ecsqm_json_free(obj);
+                        return NULL;
+                    }
                 }
             }
 
@@ -362,6 +441,31 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
             }
             if (p->pos < p->len && p->src[p->pos] == '}') {
                 p->pos++;
+                if (obj->u.obj.count >= 16) {
+                    size_t n = obj->u.obj.count;
+                    if (n > SIZE_MAX / sizeof(const ecsqm_json_kv_t *)) {
+                        jp_set_err(p, "Object key count overflow");
+                        ecsqm_json_free(obj);
+                        return NULL;
+                    }
+                    const ecsqm_json_kv_t **sorted = (const ecsqm_json_kv_t **)malloc(n * sizeof(*sorted));
+                    if (!sorted) {
+                        jp_set_err(p, "Out of memory");
+                        ecsqm_json_free(obj);
+                        return NULL;
+                    }
+                    for (size_t i = 0; i < n; ++i) sorted[i] = &obj->u.obj.pairs[i];
+                    qsort(sorted, n, sizeof(*sorted), cmp_kv_ptrs);
+                    for (size_t i = 1; i < n; ++i) {
+                        if (strcmp(sorted[i - 1]->key, sorted[i]->key) == 0) {
+                            free(sorted);
+                            jp_set_err(p, "DUPLICATE_JSON_KEY rejected");
+                            ecsqm_json_free(obj);
+                            return NULL;
+                        }
+                    }
+                    free(sorted);
+                }
                 return obj;
             }
             jp_set_err(p, "Expected ',' or '}' in object");
@@ -374,7 +478,7 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
     }
     if (c == '[') {
         p->pos++;
-        ecsqm_json_t *arr = json_alloc(ECSQM_JSON_ARR);
+        ecsqm_json_t *arr = json_alloc_or_err(p, ECSQM_JSON_ARR);
         if (!arr) return NULL;
         jp_skip_ws(p);
         if (p->pos < p->len && p->src[p->pos] == ']') {
@@ -415,24 +519,23 @@ static ecsqm_json_t *jp_parse_value(json_parser_t *p, int depth) {
     }
     if (c == 't' && p->pos + 4 <= p->len && memcmp(p->src + p->pos, "true", 4) == 0) {
         p->pos += 4;
-        ecsqm_json_t *v = json_alloc(ECSQM_JSON_BOOL);
+        ecsqm_json_t *v = json_alloc_or_err(p, ECSQM_JSON_BOOL);
         if (v) v->u.b = true;
         return v;
     }
     if (c == 'f' && p->pos + 5 <= p->len && memcmp(p->src + p->pos, "false", 5) == 0) {
         p->pos += 5;
-        ecsqm_json_t *v = json_alloc(ECSQM_JSON_BOOL);
+        ecsqm_json_t *v = json_alloc_or_err(p, ECSQM_JSON_BOOL);
         if (v) v->u.b = false;
         return v;
     }
     if (c == 'n' && p->pos + 4 <= p->len && memcmp(p->src + p->pos, "null", 4) == 0) {
         p->pos += 4;
-        return json_alloc(ECSQM_JSON_NULL);
+        return json_alloc_or_err(p, ECSQM_JSON_NULL);
     }
     if (c == '-' || isdigit((unsigned char)c)) {
         return jp_parse_number(p);
     }
-    /* Rejects NaN, Infinity, -Infinity, undefined, etc. deterministically! */
     jp_set_err(p, "NON_INTEGER_NUMBER_OR_CONSTANT or invalid JSON token rejected");
     return NULL;
 }
@@ -443,7 +546,6 @@ ecsqm_json_t *ecsqm_json_parse(const char *src, size_t len, bool strict_integers
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "NULL JSON input");
         return NULL;
     }
-    /* Strip UTF-8 BOM if present */
     if (len >= 3 && (unsigned char)src[0] == 0xEFU && (unsigned char)src[1] == 0xBBU && (unsigned char)src[2] == 0xBFU) {
         src += 3;
         len -= 3;
@@ -463,7 +565,7 @@ ecsqm_json_t *ecsqm_json_parse(const char *src, size_t len, bool strict_integers
 const ecsqm_json_t *ecsqm_json_get(const ecsqm_json_t *obj, const char *key) {
     if (!obj || obj->kind != ECSQM_JSON_OBJ || !key) return NULL;
     for (size_t i = 0; i < obj->u.obj.count; ++i) {
-        if (strcmp(obj->u.obj.pairs[i].key, key) == 0) {
+        if (obj->u.obj.pairs[i].key && strcmp(obj->u.obj.pairs[i].key, key) == 0) {
             return obj->u.obj.pairs[i].val;
         }
     }
@@ -472,8 +574,9 @@ const ecsqm_json_t *ecsqm_json_get(const ecsqm_json_t *obj, const char *key) {
 
 const char *ecsqm_json_get_str(const ecsqm_json_t *obj, const char *key, const char *def_val) {
     const ecsqm_json_t *v = ecsqm_json_get(obj, key);
-    if (!v || v->kind != ECSQM_JSON_STR) return def_val;
-    return v->u.s.ptr ? v->u.s.ptr : def_val;
+    if (!v || v->kind != ECSQM_JSON_STR || !v->u.s.ptr) return def_val;
+    if (strlen(v->u.s.ptr) != v->u.s.len) return def_val; /* Reject embedded NUL truncation hazard */
+    return v->u.s.ptr;
 }
 
 bool ecsqm_json_get_int(const ecsqm_json_t *obj, const char *key, int64_t *out_val) {
@@ -504,14 +607,8 @@ bool ecsqm_json_get_bool_strict(const ecsqm_json_t *obj, const char *key, bool *
     return true;
 }
 
-static int cmp_kv_ptrs(const void *a, const void *b) {
-    const ecsqm_json_kv_t *ka = *(const ecsqm_json_kv_t *const *)a;
-    const ecsqm_json_kv_t *kb = *(const ecsqm_json_kv_t *const *)b;
-    return strcmp(ka->key, kb->key);
-}
-
-bool ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t *out, bool strict_no_floats) {
-    if (!out) return false;
+static bool json_dump_canonical_depth(const ecsqm_json_t *v, ecsqm_buf_t *out, bool strict_no_floats, int depth) {
+    if (!out || depth > ECSQM_JSON_MAX_DEPTH) return false;
     if (!v) return ecsqm_buf_puts(out, "null");
     switch (v->kind) {
         case ECSQM_JSON_NULL:
@@ -522,31 +619,53 @@ bool ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t *out, bool str
             return ecsqm_buf_printf(out, "%lld", (long long)v->u.i);
         case ECSQM_JSON_FLOAT: {
             if (strict_no_floats || !isfinite(v->u.f)) return false;
-            double dv = (v->u.f == 0.0) ? 0.0 : v->u.f; /* Normalize -0.0 to 0.0 */
-            return ecsqm_buf_printf(out, "%.17g", dv);
+            double dv = (v->u.f == 0.0) ? 0.0 : v->u.f;
+            char fbuf[64];
+            int fn = snprintf(fbuf, sizeof(fbuf), "%.17g", dv);
+            if (fn <= 0 || (size_t)fn >= sizeof(fbuf)) return false;
+            bool has_dot_or_exp = false;
+            for (int i = 0; i < fn; ++i) {
+                if (fbuf[i] == ',') fbuf[i] = '.'; /* Locale-safe decimal separator */
+                if (fbuf[i] == '.' || fbuf[i] == 'e' || fbuf[i] == 'E') has_dot_or_exp = true;
+            }
+            if (!ecsqm_buf_append(out, fbuf, (size_t)fn)) return false;
+            if (!has_dot_or_exp) {
+                if (!ecsqm_buf_append(out, ".0", 2)) return false;
+            }
+            return true;
         }
         case ECSQM_JSON_STR:
-            return ecsqm_buf_append_json_str(out, v->u.s.ptr ? v->u.s.ptr : "");
+            return ecsqm_buf_append_json_str_n(out, v->u.s.ptr ? v->u.s.ptr : "", v->u.s.ptr ? v->u.s.len : 0);
         case ECSQM_JSON_ARR:
             if (!ecsqm_buf_puts(out, "[")) return false;
             for (size_t i = 0; i < v->u.arr.count; ++i) {
                 if (i > 0 && !ecsqm_buf_puts(out, ",")) return false;
-                if (!ecsqm_json_dump_canonical(v->u.arr.items[i], out, strict_no_floats)) return false;
+                if (!json_dump_canonical_depth(v->u.arr.items[i], out, strict_no_floats, depth + 1)) return false;
             }
             return ecsqm_buf_puts(out, "]");
         case ECSQM_JSON_OBJ: {
             if (!ecsqm_buf_puts(out, "{")) return false;
             size_t n = v->u.obj.count;
             if (n > 0) {
+                if (n > SIZE_MAX / sizeof(const ecsqm_json_kv_t *)) return false;
                 const ecsqm_json_kv_t **sorted = (const ecsqm_json_kv_t **)malloc(n * sizeof(*sorted));
                 if (!sorted) return false;
-                for (size_t i = 0; i < n; ++i) sorted[i] = &v->u.obj.pairs[i];
+                for (size_t i = 0; i < n; ++i) {
+                    if (!v->u.obj.pairs[i].key) { free(sorted); return false; }
+                    sorted[i] = &v->u.obj.pairs[i];
+                }
                 qsort(sorted, n, sizeof(*sorted), cmp_kv_ptrs);
+                for (size_t i = 1; i < n; ++i) {
+                    if (strcmp(sorted[i - 1]->key, sorted[i]->key) == 0) {
+                        free(sorted);
+                        return false;
+                    }
+                }
                 for (size_t i = 0; i < n; ++i) {
                     if (i > 0 && !ecsqm_buf_puts(out, ",")) { free(sorted); return false; }
                     if (!ecsqm_buf_append_json_str(out, sorted[i]->key)) { free(sorted); return false; }
                     if (!ecsqm_buf_puts(out, ":")) { free(sorted); return false; }
-                    if (!ecsqm_json_dump_canonical(sorted[i]->val, out, strict_no_floats)) { free(sorted); return false; }
+                    if (!json_dump_canonical_depth(sorted[i]->val, out, strict_no_floats, depth + 1)) { free(sorted); return false; }
                 }
                 free(sorted);
             }
@@ -556,7 +675,26 @@ bool ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t *out, bool str
     return false;
 }
 
+bool ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t *out, bool strict_no_floats) {
+    if (!out) return false;
+    size_t orig_len = out->len;
+    if (!json_dump_canonical_depth(v, out, strict_no_floats, 0)) {
+        out->len = orig_len;
+        if (out->data) out->data[orig_len] = '\0';
+        return false;
+    }
+    return true;
+}
+
 /* ---------------- Stage 0: Strict Rational Metrics & GAH Assessment Builder ---------------- */
+
+static bool has_non_ws(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p > 0x20U) return true;
+    }
+    return false;
+}
 
 bool ecsqm_rational_init(
     ecsqm_rational_t *m,
@@ -569,13 +707,14 @@ bool ecsqm_rational_init(
     int64_t bnum,
     int64_t bden
 ) {
-    if (!m || !id || !*id || !name || !*name) return false;
-    if (num < 0 || den <= 0 || num > den) return false;
-    if (has_base && (bnum < 0 || bden <= 0 || bnum > bden)) return false;
+    if (!m || !has_non_ws(id) || !has_non_ws(name)) return false;
+    if (num < 0 || den <= 0) return false;
+    if (has_base && (bnum < 0 || bden <= 0)) return false;
     memset(m, 0, sizeof(*m));
     int r1 = snprintf(m->metric_id, sizeof(m->metric_id), "%s", id);
     int r2 = snprintf(m->name, sizeof(m->name), "%s", name);
-    if (r1 < 0 || (size_t)r1 >= sizeof(m->metric_id) || r2 < 0 || (size_t)r2 >= sizeof(m->name)) return false;
+    if (r1 <= 0 || (size_t)r1 >= sizeof(m->metric_id) || r2 <= 0 || (size_t)r2 >= sizeof(m->name)) return false;
+    if (!ecsqm_utf8_validate(m->metric_id, (size_t)r1, true) || !ecsqm_utf8_validate(m->name, (size_t)r2, true)) return false;
     m->numerator = num;
     m->denominator = den;
     m->critical = critical;
@@ -588,21 +727,30 @@ bool ecsqm_rational_init(
 bool ecsqm_rational_to_json(const ecsqm_rational_t *m, ecsqm_buf_t *out) {
     if (!m || !out) return false;
     if (!memchr(m->metric_id, '\0', sizeof(m->metric_id)) || !memchr(m->name, '\0', sizeof(m->name))) return false;
-    if (m->numerator < 0 || m->denominator <= 0 || m->numerator > m->denominator) return false;
-    if (m->has_baseline && (m->base_numerator < 0 || m->base_denominator <= 0 || m->base_numerator > m->base_denominator)) return false;
-    if (!ecsqm_buf_puts(out, "{\"baseline\":")) return false;
-    if (m->has_baseline) {
-        if (!ecsqm_buf_printf(out, "{\"denominator\":%lld,\"numerator\":%lld}",
-                              (long long)m->base_denominator, (long long)m->base_numerator)) return false;
-    } else {
-        if (!ecsqm_buf_puts(out, "null")) return false;
+    if (!has_non_ws(m->metric_id) || !has_non_ws(m->name)) return false;
+    if (m->numerator < 0 || m->denominator <= 0) return false;
+    if (m->has_baseline && (m->base_numerator < 0 || m->base_denominator <= 0)) return false;
+    size_t orig = out->len;
+    bool ok = ecsqm_buf_puts(out, "{\"baseline\":");
+    if (ok) {
+        if (m->has_baseline) {
+            ok = ecsqm_buf_printf(out, "{\"denominator\":%lld,\"numerator\":%lld}",
+                                  (long long)m->base_denominator, (long long)m->base_numerator);
+        } else {
+            ok = ecsqm_buf_puts(out, "null");
+        }
     }
-    if (!ecsqm_buf_printf(out, ",\"critical\":%s,\"denominator\":%lld,\"metric_id\":",
-                          m->critical ? "true" : "false", (long long)m->denominator)) return false;
-    if (!ecsqm_buf_append_json_str(out, m->metric_id)) return false;
-    if (!ecsqm_buf_puts(out, ",\"name\":")) return false;
-    if (!ecsqm_buf_append_json_str(out, m->name)) return false;
-    return ecsqm_buf_printf(out, ",\"numerator\":%lld}", (long long)m->numerator);
+    if (ok) ok = ecsqm_buf_printf(out, ",\"critical\":%s,\"denominator\":%lld,\"metric_id\":",
+                                  m->critical ? "true" : "false", (long long)m->denominator);
+    if (ok) ok = ecsqm_buf_append_json_str(out, m->metric_id);
+    if (ok) ok = ecsqm_buf_puts(out, ",\"name\":");
+    if (ok) ok = ecsqm_buf_append_json_str(out, m->name);
+    if (ok) ok = ecsqm_buf_printf(out, ",\"numerator\":%lld}", (long long)m->numerator);
+    if (!ok) {
+        out->len = orig;
+        if (out->data) out->data[orig] = '\0';
+    }
+    return ok;
 }
 
 static int cmp_rational_ptrs(const void *a, const void *b) {
@@ -625,12 +773,17 @@ bool ecsqm_build_gah_request_json(
     int64_t observed_at,
     ecsqm_buf_t *out
 ) {
-    if (!request_id || !*request_id || !target_canonical_json || !*target_canonical_json || !metrics || metric_count == 0 || !out) return false;
+    if (!has_non_ws(request_id) || strlen(request_id) > 256 ||
+        !target_canonical_json || !*target_canonical_json ||
+        !metrics || metric_count == 0 || metric_count > 4096 ||
+        metric_count > SIZE_MAX / sizeof(const ecsqm_rational_t *) ||
+        observed_at < 0 || !out) {
+        return false;
+    }
     time_t raw_t = time(NULL);
-    int64_t now_ep = observed_at > 0 ? observed_at : (raw_t != (time_t)-1 ? (int64_t)raw_t : 0);
-    if (now_ep < 0) return false;
+    int64_t now_ep = (observed_at > 0) ? observed_at : (raw_t != (time_t)-1 ? (int64_t)raw_t : 0);
+    if (now_ep < 1) return false;
 
-    /* Validate & canonicalize target_canonical_json strictly without floats */
     char terr[128];
     ecsqm_json_t *tdoc = ecsqm_json_parse(target_canonical_json, strlen(target_canonical_json), true, terr, sizeof(terr));
     if (!tdoc) return false;
@@ -646,13 +799,12 @@ bool ecsqm_build_gah_request_json(
     char target_dig[65], contract_dig[65];
     ecsqm_sha256_hex(tcanon.data, tcanon.len, target_dig);
     ecsqm_buf_free(&tcanon);
-    static const char CVER[] = "ecsqm.gah-contract.v1";
-    ecsqm_sha256_hex(CVER, sizeof(CVER) - 1, contract_dig);
 
     const ecsqm_rational_t **sorted_m = (const ecsqm_rational_t **)malloc(metric_count * sizeof(*sorted_m));
     if (!sorted_m) return false;
     for (size_t i = 0; i < metric_count; ++i) {
-        if (!memchr(metrics[i].metric_id, '\0', sizeof(metrics[i].metric_id)) || !metrics[i].metric_id[0]) {
+        if (!memchr(metrics[i].metric_id, '\0', sizeof(metrics[i].metric_id)) || !has_non_ws(metrics[i].metric_id) ||
+            !memchr(metrics[i].name, '\0', sizeof(metrics[i].name)) || !has_non_ws(metrics[i].name)) {
             free(sorted_m);
             return false;
         }
@@ -665,6 +817,25 @@ bool ecsqm_build_gah_request_json(
             return false;
         }
     }
+
+    /* Bind contract_digest to canonical metric descriptor tuple list */
+    ecsqm_buf_t cpre;
+    ecsqm_buf_init(&cpre);
+    bool cok = ecsqm_buf_puts(&cpre, "[\"ecsqm.gah-contract.v1\"");
+    for (size_t i = 0; i < metric_count && cok; ++i) {
+        cok = ecsqm_buf_puts(&cpre, ",[") &&
+              ecsqm_buf_append_json_str(&cpre, sorted_m[i]->metric_id) &&
+              ecsqm_buf_printf(&cpre, ",%s,%s]",
+                               sorted_m[i]->critical ? "true" : "false",
+                               sorted_m[i]->has_baseline ? "true" : "false");
+    }
+    if (!cok || !ecsqm_buf_puts(&cpre, "]")) {
+        ecsqm_buf_free(&cpre);
+        free(sorted_m);
+        return false;
+    }
+    ecsqm_sha256_hex(cpre.data, cpre.len, contract_dig);
+    ecsqm_buf_free(&cpre);
 
     ecsqm_buf_t tmp;
     ecsqm_buf_init(&tmp);
@@ -701,44 +872,80 @@ bool ecsqm_build_gah_request_json(
     return ok;
 }
 
-/* Strip leading `<think>...</think>` ONLY when `<think>` precedes the opening `{`!
- * Never jump past `{` when literal `"</think>"` appears inside a JSON string value.
- */
-ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content) {
-    if (!raw_content) return NULL;
-    const char *scan = raw_content;
-    while (*scan && isspace((unsigned char)*scan)) scan++;
-    const char *first_brace = strchr(scan, '{');
-    const char *think_open  = strstr(scan, "<think>");
-    if (think_open && (!first_brace || think_open < first_brace)) {
-        const char *think_close = strstr(think_open, "</think>");
-        if (think_close) scan = think_close + 8;
-    }
+/* ---------------- Prompt-Injection-Safe O(N) LLM JSON Extractor ---------------- */
 
-    for (const char *s = strchr(scan, '{'); s != NULL; s = strchr(s + 1, '{')) {
-        int depth = 0;
-        bool in_str = false, esc = false;
-        for (const char *q = s; *q; ++q) {
-            char c = *q;
-            if (in_str) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') in_str = false;
-            } else {
-                if (c == '"') in_str = true;
-                else if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) {
-                        char err[128];
-                        ecsqm_json_t *obj = ecsqm_json_parse(s, (size_t)(q - s + 1), false, err, sizeof(err));
-                        if (obj && obj->kind == ECSQM_JSON_OBJ) return obj;
-                        ecsqm_json_free(obj);
-                        break;
-                    }
-                }
+static char ascii_lc(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool ci_match_lit(const char *s, size_t avail, const char *lit, size_t lit_len) {
+    if (avail < lit_len) return false;
+    for (size_t i = 0; i < lit_len; ++i) {
+        if (ascii_lc(s[i]) != lit[i]) return false;
+    }
+    return true;
+}
+
+/* Has an unmatched closing `</think>` outside any `<think>...</think>` pair in s[0..len)? */
+static bool has_unmatched_think_close(const char *s, size_t len) {
+    int think_depth = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '<') {
+            if (ci_match_lit(s + i, len - i, "<think>", 7)) {
+                think_depth++;
+                i += 6;
+            } else if (ci_match_lit(s + i, len - i, "</think>", 8)) {
+                if (think_depth == 0) return true;
+                think_depth--;
+                i += 7;
             }
         }
+    }
+    return false;
+}
+
+ecsqm_json_t *ecsqm_extract_llm_json_object(const char *raw_content) {
+    if (!raw_content) return NULL;
+    size_t total_len = strlen(raw_content);
+    size_t i = 0;
+
+    while (i < total_len) {
+        /* Skip leading or interleaved `<think>...</think>` reasoning blocks safely */
+        if (raw_content[i] == '<' && ci_match_lit(raw_content + i, total_len - i, "<think>", 7)) {
+            i += 7;
+            /* Advance past the OUTERMOST closing `</think>` before resuming JSON scan;
+             * if `<think>` is never closed (truncated reasoning), fail closed (return NULL)!
+             */
+            size_t last_close = SIZE_MAX;
+            for (size_t k = i; k < total_len; ++k) {
+                if (raw_content[k] == '<' && ci_match_lit(raw_content + k, total_len - k, "</think>", 8)) {
+                    last_close = k + 8;
+                }
+            }
+            if (last_close == SIZE_MAX) return NULL;
+            i = last_close;
+            continue;
+        }
+
+        if (raw_content[i] == '{') {
+            char err[128] = "";
+            json_parser_t jp = { raw_content + i, total_len - i, 0, false, err, sizeof(err) };
+            ecsqm_json_t *obj = jp_parse_value(&jp, 0);
+            if (obj) {
+                size_t consumed = jp.pos > 0 ? jp.pos : 1;
+                if (obj->kind == ECSQM_JSON_OBJ &&
+                    !has_unmatched_think_close(raw_content + i + consumed, total_len - (i + consumed))) {
+                    return obj;
+                }
+                ecsqm_json_free(obj);
+                i += consumed;
+                continue;
+            }
+            /* Advance in O(N) past the failed span so 1 MiB of '{' never runs O(N^2) */
+            i += (jp.pos > 1) ? jp.pos : 1;
+            continue;
+        }
+        i++;
     }
     return NULL;
 }

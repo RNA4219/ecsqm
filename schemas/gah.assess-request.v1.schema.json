@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/RNA4219/ecsqm/schemas/gah.assess-request.v1.schema.json",
   "title": "Strict Integer Rational Guardrail Assessment Request (GAH-Compatible v1)",
-  "description": "SPDX-License-Identifier: LicenseRef-MITNC-1.0. Licensed under MIT + NO CLAUDE License (MITNC-1.0) with NOTICE attribution preservation (Copyright 2026 R_N_A / Original developer: RNA4219). Rejects floating-point numbers.",
+  "description": "SPDX-License-Identifier: LicenseRef-MITNC-1.0. Licensed under MIT + NO CLAUDE License (MITNC-1.0) with NOTICE attribution preservation (Copyright 2026 R_N_A / Original developer: RNA4219). Enforces lexical base-10 signed 64-bit integers (rejecting floating-point or scientific tokens).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -23,12 +23,12 @@
   ],
   "properties": {
     "schema_version": { "type": "integer", "const": 1 },
-    "request_id": { "type": "string", "minLength": 1 },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
     "target_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "contract_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "purpose": { "type": "string", "minLength": 1 },
-    "observed_at": { "type": "integer", "minimum": 1 },
-    "assessed_at": { "type": "integer", "minimum": 1 },
+    "purpose": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" },
+    "observed_at": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+    "assessed_at": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
     "required_missing": { "type": "boolean" },
     "critical_missing": { "type": "boolean" },
     "integrity_failure": { "type": "boolean" },
@@ -38,16 +38,17 @@
     "metrics": {
       "type": "array",
       "minItems": 1,
+      "maxItems": 4096,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["metric_id", "name", "critical", "numerator", "denominator", "baseline"],
         "properties": {
-          "metric_id": { "type": "string", "minLength": 1 },
-          "name": { "type": "string", "minLength": 1 },
+          "metric_id": { "type": "string", "minLength": 1, "maxLength": 191, "pattern": "\\S" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 319, "pattern": "\\S" },
           "critical": { "type": "boolean" },
-          "numerator": { "type": "integer", "minimum": 0 },
-          "denominator": { "type": "integer", "minimum": 1 },
+          "numerator": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+          "denominator": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
           "baseline": {
             "oneOf": [
               { "type": "null" },
@@ -56,8 +57,8 @@
                 "additionalProperties": false,
                 "required": ["numerator", "denominator"],
                 "properties": {
-                  "numerator": { "type": "integer", "minimum": 0 },
-                  "denominator": { "type": "integer", "minimum": 1 }
+                  "numerator": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+                  "denominator": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 }
                 }
               }
             ]

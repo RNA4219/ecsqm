@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define ECSQM_VERSION "0.2.1-c11"
+#define ECSQM_VERSION "0.3.0-c11"
 #define ECSQM_SCHEMA_VERSION "ecsqm.report.v1"
 
 #define ECSQM_EXIT_OK    0
@@ -49,11 +49,15 @@ bool ecsqm_buf_append(ecsqm_buf_t *b, const char *s, size_t n);
 bool ecsqm_buf_puts(ecsqm_buf_t *b, const char *s);
 bool ecsqm_buf_printf(ecsqm_buf_t *b, const char *fmt, ...);
 bool ecsqm_buf_append_json_str(ecsqm_buf_t *b, const char *s);
+bool ecsqm_buf_append_json_str_n(ecsqm_buf_t *b, const char *s, size_t len);
+bool ecsqm_utf8_validate(const char *s, size_t len, bool reject_nul);
+char *ecsqm_read_file_raw(const char *path, size_t *out_len);
 char *ecsqm_read_file_utf8(const char *path, size_t *out_len);
 bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_t len, bool append, bool fsync_disk);
 
 /* ---------------- Cryptography & Fast Hashing ---------------- */
 
+void     ecsqm_secure_zero(void *ptr, size_t len);
 void     ecsqm_sha256(const void *data, size_t len, uint8_t out32[32]);
 void     ecsqm_sha256_hex(const void *data, size_t len, char out_hex65[65]);
 void     ecsqm_hmac_sha256_hex(const void *key, size_t key_len, const void *msg, size_t msg_len, char out_hex65[65]);
@@ -114,8 +118,8 @@ bool                ecsqm_json_dump_canonical(const ecsqm_json_t *v, ecsqm_buf_t
 /* ---------------- Stage 0: Strict Rational Metrics & Public Contracts ---------------- */
 
 typedef struct {
-    char    metric_id[96];
-    char    name[160];
+    char    metric_id[192];
+    char    name[320];
     int64_t numerator;
     int64_t denominator;
     bool    critical;
@@ -154,10 +158,10 @@ bool ecsqm_build_gah_request_json(
 /* ---------------- Stage 0 (P0-4): Memoized Zero-Leak Sanitizer ---------------- */
 
 typedef struct {
-    char   file[260];
+    char   file[1024];
     size_t line;
-    char   rule[64];
-    char   redacted[32];
+    char   rule[96];
+    char   redacted[64];
 } ecsqm_violation_t;
 
 void   ecsqm_sanitize_compute_digest16(const char *token, char out17[17]);

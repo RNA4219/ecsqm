@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
 # Copyright (c) 2026 R_N_A (Original developer: RNA4219)
 CC ?= cc
-CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror -Iinclude
+CFLAGS ?= -O3 -Wall -Wextra -Werror
+override CPPFLAGS += -Iinclude -D__USE_MINGW_ANSI_STDIO=1
+override CFLAGS := -std=c11 $(CFLAGS)
 
-ifeq ($(OS),Windows_NT)
+TARGET_TRIPLE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifneq (,$(findstring mingw,$(TARGET_TRIPLE))$(findstring windows,$(TARGET_TRIPLE)))
+    EXE_EXT := .exe
+    LDLIBS := -lws2_32
+else ifeq ($(OS),Windows_NT)
     EXE_EXT := .exe
     LDLIBS := -lws2_32
 else
@@ -28,10 +34,10 @@ CORE_SRCS := \
 all: ecsqm$(EXE_EXT) test_ecsqm$(EXE_EXT)
 
 ecsqm$(EXE_EXT): $(CORE_SRCS) include/ecsqm.h
-	$(CC) $(CFLAGS) $(CORE_SRCS) -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_SRCS) -o $@ $(LDLIBS)
 
 test_ecsqm$(EXE_EXT): $(CORE_SRCS) tests/test_ecsqm_c.c include/ecsqm.h
-	$(CC) $(CFLAGS) -DECSQM_NO_CLI_MAIN=1 $(CORE_SRCS) tests/test_ecsqm_c.c -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DECSQM_NO_CLI_MAIN=1 $(CORE_SRCS) tests/test_ecsqm_c.c -o $@ $(LDLIBS)
 
 test: test_ecsqm$(EXE_EXT)
 	./test_ecsqm$(EXE_EXT)

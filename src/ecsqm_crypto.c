@@ -2,20 +2,29 @@
  * SPDX-License-Identifier: LicenseRef-RNA-TPSAL-1.0 AND LicenseRef-MITNC-1.0
  * Copyright (c) 2026 R_N_A (Original developer: RNA4219)
  *
- * FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, FNV-1a 64-bit, Dynamic Buffer, and Crash-Durable File I/O.
+ * Hardened FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256 (with stack scrubbing),
+ * FNV-1a 64-bit, RFC 3629 UTF-8 Validator, Aliasing-Safe Dynamic Buffer, and
+ * Exclusive/Symlink-Safe Crash-Durable File I/O.
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #endif
 
 #include "ecsqm.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #else
@@ -23,15 +32,56 @@
 #include <unistd.h>
 #endif
 
-/* ---------------- Dynamic Buffer & Safe File I/O ---------------- */
+#define ECSQM_MAX_READ_FILE_BYTES (256ULL * 1024ULL * 1024ULL)
+
+/* ---------------- RFC 3629 Strict UTF-8 Validator ---------------- */
+
+bool ecsqm_utf8_validate(const char *s, size_t len, bool reject_nul) {
+    if (len == 0) return true;
+    if (!s) return false;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b0 = p[i];
+        if (b0 == 0x00U && reject_nul) return false;
+        if (b0 < 0x80U) {
+            i += 1;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1 >= len) return false;
+            if ((p[i + 1] & 0xC0U) != 0x80U) return false;
+            i += 2;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2 >= len) return false;
+            unsigned char b1 = p[i + 1], b2 = p[i + 2];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return false;
+            if (b0 == 0xE0U && b1 < 0xA0U) return false;          /* Overlong 3-byte */
+            if (b0 == 0xEDU && b1 >= 0xA0U) return false;         /* UTF-16 surrogates U+D800..U+DFFF */
+            i += 3;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3 >= len) return false;
+            unsigned char b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return false;
+            if (b0 == 0xF0U && b1 < 0x90U) return false;          /* Overlong 4-byte */
+            if (b0 == 0xF4U && b1 > 0x8FU) return false;          /* > U+10FFFF */
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---------------- Aliasing-Safe Dynamic Buffer ---------------- */
 
 void ecsqm_buf_init(ecsqm_buf_t *b) {
+    if (!b) return;
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
 }
 
 void ecsqm_buf_free(ecsqm_buf_t *b) {
+    if (!b) return;
     free(b->data);
     b->data = NULL;
     b->len = 0;
@@ -39,6 +89,7 @@ void ecsqm_buf_free(ecsqm_buf_t *b) {
 }
 
 void ecsqm_buf_clear(ecsqm_buf_t *b) {
+    if (!b) return;
     if (b->data) {
         b->data[0] = '\0';
     }
@@ -46,12 +97,12 @@ void ecsqm_buf_clear(ecsqm_buf_t *b) {
 }
 
 bool ecsqm_buf_reserve(ecsqm_buf_t *b, size_t extra) {
-    if (extra > SIZE_MAX - b->len - 1) return false;
+    if (!b || b->len >= SIZE_MAX || extra > SIZE_MAX - b->len - 1) return false;
     size_t need = b->len + extra + 1;
     if (need <= b->cap) {
         return true;
     }
-    size_t new_cap = b->cap ? b->cap * 2 : 256;
+    size_t new_cap = b->cap ? b->cap : 256;
     while (new_cap < need) {
         if (new_cap > SIZE_MAX / 2) {
             new_cap = need;
@@ -69,11 +120,25 @@ bool ecsqm_buf_reserve(ecsqm_buf_t *b, size_t extra) {
 }
 
 bool ecsqm_buf_append(ecsqm_buf_t *b, const char *s, size_t n) {
+    if (!b || (n > 0 && !s)) return false;
+    bool aliased = false;
+    size_t alias_off = 0;
+    if (n > 0 && b->data != NULL) {
+        uintptr_t base = (uintptr_t)b->data;
+        uintptr_t end  = base + b->cap;
+        uintptr_t sp   = (uintptr_t)s;
+        if (sp >= base && sp < end) {
+            if (n > b->cap - (size_t)(sp - base)) return false;
+            aliased = true;
+            alias_off = (size_t)(sp - base);
+        }
+    }
     if (!ecsqm_buf_reserve(b, n)) {
         return false;
     }
-    if (n > 0 && s) {
-        memcpy(b->data + b->len, s, n);
+    if (n > 0) {
+        const char *src = aliased ? (b->data + alias_off) : s;
+        memmove(b->data + b->len, src, n);
     }
     b->len += n;
     b->data[b->len] = '\0';
@@ -81,10 +146,12 @@ bool ecsqm_buf_append(ecsqm_buf_t *b, const char *s, size_t n) {
 }
 
 bool ecsqm_buf_puts(ecsqm_buf_t *b, const char *s) {
-    return s ? ecsqm_buf_append(b, s, strlen(s)) : true;
+    if (!b) return false;
+    return s ? ecsqm_buf_append(b, s, strlen(s)) : ecsqm_buf_reserve(b, 0);
 }
 
 bool ecsqm_buf_printf(ecsqm_buf_t *b, const char *fmt, ...) {
+    if (!b || !fmt) return false;
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
@@ -98,70 +165,136 @@ bool ecsqm_buf_printf(ecsqm_buf_t *b, const char *fmt, ...) {
         va_end(ap2);
         return false;
     }
-    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap2);
+    int n2 = vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap2);
     va_end(ap2);
+    if (n2 < 0 || n2 != n) {
+        b->data[b->len] = '\0';
+        return false;
+    }
     b->len += (size_t)n;
     return true;
 }
 
-bool ecsqm_buf_append_json_str(ecsqm_buf_t *b, const char *s) {
+bool ecsqm_buf_append_json_str_n(ecsqm_buf_t *b, const char *s, size_t len) {
+    if (!b || (len > 0 && !s)) return false;
+    if (!ecsqm_utf8_validate(s, len, false)) return false;
+    size_t orig_len = b->len;
     if (!ecsqm_buf_append(b, "\"", 1)) {
         return false;
     }
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-            unsigned char c = *p;
-            switch (c) {
-                case '"':  if (!ecsqm_buf_append(b, "\\\"", 2)) return false; break;
-                case '\\': if (!ecsqm_buf_append(b, "\\\\", 2)) return false; break;
-                case '\b': if (!ecsqm_buf_append(b, "\\b", 2))  return false; break;
-                case '\f': if (!ecsqm_buf_append(b, "\\f", 2))  return false; break;
-                case '\n': if (!ecsqm_buf_append(b, "\\n", 2))  return false; break;
-                case '\r': if (!ecsqm_buf_append(b, "\\r", 2))  return false; break;
-                case '\t': if (!ecsqm_buf_append(b, "\\t", 2))  return false; break;
-                default:
-                    if (c < 0x20) {
-                        if (!ecsqm_buf_printf(b, "\\u%04x", (unsigned int)c)) return false;
-                    } else {
-                        char ch = (char)c;
-                        if (!ecsqm_buf_append(b, &ch, 1)) return false;
-                    }
-                    break;
-            }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = true;
+        switch (c) {
+            case '"':  ok = ecsqm_buf_append(b, "\\\"", 2); break;
+            case '\\': ok = ecsqm_buf_append(b, "\\\\", 2); break;
+            case '\b': ok = ecsqm_buf_append(b, "\\b", 2);  break;
+            case '\f': ok = ecsqm_buf_append(b, "\\f", 2);  break;
+            case '\n': ok = ecsqm_buf_append(b, "\\n", 2);  break;
+            case '\r': ok = ecsqm_buf_append(b, "\\r", 2);  break;
+            case '\t': ok = ecsqm_buf_append(b, "\\t", 2);  break;
+            default:
+                if (c < 0x20U) {
+                    ok = ecsqm_buf_printf(b, "\\u%04x", (unsigned int)c);
+                } else {
+                    char ch = (char)c;
+                    ok = ecsqm_buf_append(b, &ch, 1);
+                }
+                break;
+        }
+        if (!ok) {
+            b->len = orig_len;
+            if (b->data) b->data[orig_len] = '\0';
+            return false;
         }
     }
-    return ecsqm_buf_append(b, "\"", 1);
+    if (!ecsqm_buf_append(b, "\"", 1)) {
+        b->len = orig_len;
+        if (b->data) b->data[orig_len] = '\0';
+        return false;
+    }
+    return true;
 }
 
-char *ecsqm_read_file_utf8(const char *path, size_t *out_len) {
+bool ecsqm_buf_append_json_str(ecsqm_buf_t *b, const char *s) {
+    if (!b) return false;
+    if (!s) return ecsqm_buf_append_json_str_n(b, "", 0);
+    return ecsqm_buf_append_json_str_n(b, s, strlen(s));
+}
+
+/* ---------------- Hardened Streaming & Crash-Durable File I/O ---------------- */
+
+char *ecsqm_read_file_raw(const char *path, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!path || !*path) return NULL;
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) {
+
+#ifdef _WIN32
+    int fd = _fileno(fp);
+    struct __stat64 st;
+    if (fd < 0 || _fstat64(fd, &st) != 0 || (st.st_mode & _S_IFDIR) != 0 ||
+        (st.st_mode & _S_IFREG) == 0 || (uint64_t)st.st_size > ECSQM_MAX_READ_FILE_BYTES) {
         fclose(fp);
         return NULL;
     }
-    long sz = ftell(fp);
-    if (sz < 0) {
+    size_t hint = (size_t)st.st_size;
+#else
+    int fd = fileno(fp);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) ||
+        !S_ISREG(st.st_mode) || (uint64_t)st.st_size > ECSQM_MAX_READ_FILE_BYTES) {
         fclose(fp);
         return NULL;
     }
-    rewind(fp);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
+    size_t hint = (size_t)st.st_size;
+#endif
+
+    ecsqm_buf_t acc;
+    ecsqm_buf_init(&acc);
+    if (!ecsqm_buf_reserve(&acc, hint > 0 ? hint : 16)) {
         fclose(fp);
         return NULL;
     }
-    size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
+
+    char chunk[16384];
+    for (;;) {
+        size_t got = fread(chunk, 1, sizeof(chunk), fp);
+        if (got > 0) {
+            if ((uint64_t)(acc.len + got) > ECSQM_MAX_READ_FILE_BYTES || !ecsqm_buf_append(&acc, chunk, got)) {
+                ecsqm_buf_free(&acc);
+                fclose(fp);
+                return NULL;
+            }
+        }
+        if (got < sizeof(chunk)) {
+            if (ferror(fp)) {
+                ecsqm_buf_free(&acc);
+                fclose(fp);
+                return NULL;
+            }
+            break;
+        }
+    }
     fclose(fp);
-    buf[rd] = '\0';
-    if (out_len) *out_len = rd;
-    return buf;
+    if (out_len) *out_len = acc.len;
+    return acc.data;
+}
+
+char *ecsqm_read_file_utf8(const char *path, size_t *out_len) {
+    size_t len = 0;
+    char *raw = ecsqm_read_file_raw(path, &len);
+    if (!raw) return NULL;
+    if (!ecsqm_utf8_validate(raw, len, true)) {
+        free(raw);
+        return NULL;
+    }
+    if (out_len) *out_len = len;
+    return raw;
 }
 
 static bool write_and_sync_fp(FILE *fp, const char *data, size_t len, bool fsync_disk) {
-    if (len > 0 && fwrite(data, 1, len, fp) != len) {
+    if (len > 0 && (!data || fwrite(data, 1, len, fp) != len)) {
         return false;
     }
     if (fflush(fp) != 0) {
@@ -181,17 +314,98 @@ static bool write_and_sync_fp(FILE *fp, const char *data, size_t len, bool fsync
     return true;
 }
 
+#ifndef _WIN32
+static void fsync_parent_dir_posix(const char *path) {
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+    ecsqm_buf_t dirp;
+    ecsqm_buf_init(&dirp);
+    if (!slash) {
+        ecsqm_buf_puts(&dirp, ".");
+    } else if (slash == path) {
+        ecsqm_buf_puts(&dirp, "/");
+    } else {
+        ecsqm_buf_append(&dirp, path, (size_t)(slash - path));
+    }
+    if (dirp.data) {
+        int dfd = open(dirp.data, O_RDONLY
+#ifdef O_DIRECTORY
+            | O_DIRECTORY
+#endif
+#ifdef O_CLOEXEC
+            | O_CLOEXEC
+#endif
+        );
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+    }
+    ecsqm_buf_free(&dirp);
+}
+#endif
+
+static uint64_t next_tmp_seq(void) {
+#ifdef _WIN32
+    static volatile LONG64 seq = 0;
+    return (uint64_t)InterlockedIncrement64(&seq);
+#elif defined(__GNUC__) || defined(__clang__)
+    static uint64_t seq = 0;
+    return __atomic_add_fetch(&seq, 1ULL, __ATOMIC_RELAXED);
+#else
+    static uint64_t seq = 0;
+    return ++seq;
+#endif
+}
+
 bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_t len, bool append, bool fsync_disk) {
-    if (!path || !*path) return false;
+    if (!path || !*path || (len > 0 && !data)) return false;
+
     if (append) {
-        FILE *fp = fopen(path, "ab");
-        if (!fp) return false;
+#ifdef _WIN32
+        DWORD attrs = GetFileAttributesA(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return false;
+        }
+        int fd = _open(path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd < 0) return false;
+        __int64 orig_sz = _lseeki64(fd, 0, SEEK_END);
+        FILE *fp = _fdopen(fd, "ab");
+        if (!fp) { _close(fd); return false; }
         bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
+        if (!ok && orig_sz >= 0) {
+            fflush(fp);
+            (void)_chsize_s(_fileno(fp), orig_sz);
+        }
         if (fclose(fp) != 0) ok = false;
         return ok;
+#else
+        int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        int fd = open(path, flags, 0600);
+        if (fd < 0) return false;
+        struct stat st;
+        off_t orig_sz = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? st.st_size : -1;
+        if (orig_sz < 0) { close(fd); return false; }
+        FILE *fp = fdopen(fd, "ab");
+        if (!fp) { close(fd); return false; }
+        bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
+        if (!ok) {
+            fflush(fp);
+            (void)ftruncate(fileno(fp), orig_sz);
+        }
+        if (fclose(fp) != 0) ok = false;
+        if (ok && fsync_disk) fsync_parent_dir_posix(path);
+        return ok;
+#endif
     }
 
-    /* True atomic replacement via sibling temp file + fsync + atomic rename */
+    /* True atomic replacement via exclusive-created sibling temp file + fsync + atomic rename */
     ecsqm_buf_t tmp_path;
     ecsqm_buf_init(&tmp_path);
 #ifdef _WIN32
@@ -199,16 +413,57 @@ bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_
 #else
     unsigned long pid = (unsigned long)getpid();
 #endif
-    if (!ecsqm_buf_printf(&tmp_path, "%s.tmp.%lu", path, pid)) {
-        ecsqm_buf_free(&tmp_path);
-        return false;
-    }
 
-    FILE *fp = fopen(tmp_path.data, "wb");
+    FILE *fp = NULL;
+    for (unsigned int attempt = 0; attempt < 32U && !fp; ++attempt) {
+        ecsqm_buf_clear(&tmp_path);
+        if (!ecsqm_buf_printf(&tmp_path, "%s.tmp.%lu.%llu.%u",
+                              path, pid, (unsigned long long)next_tmp_seq(), attempt)) {
+            ecsqm_buf_free(&tmp_path);
+            return false;
+        }
+#ifdef _WIN32
+        int tfd = _open(tmp_path.data, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (tfd < 0) {
+            if (errno == EEXIST) continue;
+            ecsqm_buf_free(&tmp_path);
+            return false;
+        }
+        fp = _fdopen(tfd, "wb");
+        if (!fp) {
+            _close(tfd);
+            remove(tmp_path.data);
+            ecsqm_buf_free(&tmp_path);
+            return false;
+        }
+#else
+        int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        int tfd = open(tmp_path.data, flags, 0600);
+        if (tfd < 0) {
+            if (errno == EEXIST) continue;
+            ecsqm_buf_free(&tmp_path);
+            return false;
+        }
+        fp = fdopen(tfd, "wb");
+        if (!fp) {
+            close(tfd);
+            unlink(tmp_path.data);
+            ecsqm_buf_free(&tmp_path);
+            return false;
+        }
+#endif
+    }
     if (!fp) {
         ecsqm_buf_free(&tmp_path);
         return false;
     }
+
     bool ok = write_and_sync_fp(fp, data, len, fsync_disk);
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
@@ -225,16 +480,25 @@ bool ecsqm_write_file_atomic_or_append(const char *path, const char *data, size_
     }
 #else
     if (rename(tmp_path.data, path) != 0) {
-        remove(tmp_path.data);
+        unlink(tmp_path.data);
         ecsqm_buf_free(&tmp_path);
         return false;
     }
+    if (fsync_disk) fsync_parent_dir_posix(path);
 #endif
     ecsqm_buf_free(&tmp_path);
     return true;
 }
 
-/* ---------------- FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 ---------------- */
+/* ---------------- Constant-Time Memory Scrubbing & Cryptography ---------------- */
+
+void ecsqm_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile unsigned char *vp = (volatile unsigned char *)ptr;
+    while (len--) {
+        *vp++ = 0U;
+    }
+}
 
 static const uint32_t K256[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
@@ -248,7 +512,8 @@ static const uint32_t K256[64] = {
 };
 
 static inline uint32_t rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32U - n));
+    n &= 31U;
+    return (x >> n) | (x << ((0U - n) & 31U));
 }
 
 typedef struct {
@@ -289,6 +554,7 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
 
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    ecsqm_secure_zero(w, sizeof(w));
 }
 
 static void sha256_init(sha256_ctx_t *ctx) {
@@ -301,6 +567,7 @@ static void sha256_init(sha256_ctx_t *ctx) {
 }
 
 static void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (!data || len == 0) return;
     for (size_t i = 0; i < len; ++i) {
         ctx->buf[ctx->buflen++] = data[i];
         ctx->bitcount += 8;
@@ -329,12 +596,18 @@ static void sha256_final(sha256_ctx_t *ctx, uint8_t out32[32]) {
         out32[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
         out32[i * 4 + 3] = (uint8_t)(ctx->state[i]);
     }
+    ecsqm_secure_zero(ctx, sizeof(*ctx));
 }
 
 void ecsqm_sha256(const void *data, size_t len, uint8_t out32[32]) {
+    if (!out32) return;
+    if (len > 0 && !data) {
+        memset(out32, 0, 32);
+        return;
+    }
     sha256_ctx_t ctx;
     sha256_init(&ctx);
-    if (len > 0 && data) {
+    if (len > 0) {
         sha256_update(&ctx, (const uint8_t *)data, len);
     }
     sha256_final(&ctx, out32);
@@ -350,17 +623,30 @@ static void bytes_to_hex(const uint8_t *in, size_t n, char *out) {
 }
 
 void ecsqm_sha256_hex(const void *data, size_t len, char out_hex65[65]) {
+    if (!out_hex65) return;
+    if (len > 0 && !data) {
+        memset(out_hex65, '0', 64);
+        out_hex65[64] = '\0';
+        return;
+    }
     uint8_t dig[32];
     ecsqm_sha256(data, len, dig);
     bytes_to_hex(dig, 32, out_hex65);
+    ecsqm_secure_zero(dig, sizeof(dig));
 }
 
 void ecsqm_hmac_sha256_hex(const void *key, size_t key_len, const void *msg, size_t msg_len, char out_hex65[65]) {
+    if (!out_hex65) return;
+    if ((key_len > 0 && !key) || (msg_len > 0 && !msg)) {
+        memset(out_hex65, '0', 64);
+        out_hex65[64] = '\0';
+        return;
+    }
     uint8_t k_block[64];
     memset(k_block, 0, sizeof(k_block));
     if (key_len > 64) {
         ecsqm_sha256(key, key_len, k_block);
-    } else if (key_len > 0 && key) {
+    } else if (key_len > 0) {
         memcpy(k_block, key, key_len);
     }
 
@@ -374,7 +660,7 @@ void ecsqm_hmac_sha256_hex(const void *key, size_t key_len, const void *msg, siz
     uint8_t inner_dig[32], final_dig[32];
     sha256_init(&inner);
     sha256_update(&inner, ipad, 64);
-    if (msg_len > 0 && msg) {
+    if (msg_len > 0) {
         sha256_update(&inner, (const uint8_t *)msg, msg_len);
     }
     sha256_final(&inner, inner_dig);
@@ -385,19 +671,32 @@ void ecsqm_hmac_sha256_hex(const void *key, size_t key_len, const void *msg, siz
     sha256_final(&outer, final_dig);
 
     bytes_to_hex(final_dig, 32, out_hex65);
+    ecsqm_secure_zero(k_block, sizeof(k_block));
+    ecsqm_secure_zero(ipad, sizeof(ipad));
+    ecsqm_secure_zero(opad, sizeof(opad));
+    ecsqm_secure_zero(inner_dig, sizeof(inner_dig));
+    ecsqm_secure_zero(final_dig, sizeof(final_dig));
 }
 
+/* Constant-time NUL-safe comparison: rejects len==0 and never reads past '\0' on short strings */
 bool ecsqm_timingsafe_eq(const char *a, const char *b, size_t len) {
-    if (!a || !b) return false;
+    if (!a || !b || len == 0) return false;
+    size_t ia = 0, ib = 0;
     volatile unsigned char diff = 0;
     for (size_t i = 0; i < len; ++i) {
-        diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
+        unsigned char ca = (unsigned char)a[ia];
+        unsigned char cb = (unsigned char)b[ib];
+        diff |= (unsigned char)(ca ^ cb);
+        diff |= (unsigned char)((ca == 0U) | (cb == 0U));
+        ia += (size_t)(ca != 0U);
+        ib += (size_t)(cb != 0U);
     }
-    return diff == 0;
+    return diff == 0U;
 }
 
 uint64_t ecsqm_fnv1a64(const void *data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
+    if (!data || len == 0) return h;
     const uint8_t *p = (const uint8_t *)data;
     for (size_t i = 0; i < len; ++i) {
         h ^= (uint64_t)p[i];

@@ -20,11 +20,15 @@
     },
     "engine_version": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "\\S"
     },
     "command": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "\\S"
     },
     "exit_code": {
       "type": "integer",
@@ -36,9 +40,13 @@
     "non_guarantees": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "\\S"
       },
-      "minItems": 1
+      "minItems": 1,
+      "maxItems": 32
     }
   }
 }
